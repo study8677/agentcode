@@ -1,8 +1,10 @@
+import { readdirSync } from "node:fs";
 import { join } from "node:path";
 
+import { tsImport } from "tsx/esm/api";
 import { z } from "zod";
 
-import { challengeDirectories, normalizeText, physicalFiles, readJson } from "./lib.mjs";
+import { challengeDirectories, normalizeText, physicalFiles, readJson, repoRoot } from "./lib.mjs";
 
 const allowedSeverities = new Set(["critical", "high", "medium", "low", "check"]);
 const allowedKinds = new Set(["defect", "verification", "test"]);
@@ -30,11 +32,12 @@ const errors = [];
 const warnings = [];
 
 const localizedSchema = z.object({ zh: z.string().min(1), en: z.string().min(1) }).strict();
-const sourceLinkSchema = z.object({ label: z.string().min(1), url: z.string().url() }).strict();
+const httpUrl = z.url({ protocol: /^https?$/ });
+const sourceLinkSchema = z.object({ label: z.string().min(1), url: httpUrl }).strict();
 const metadataSchema = z.object({
   id: z.string().min(1),
   order: z.number().int().positive(),
-  slug: z.string().min(1),
+  slug: z.string().regex(/^[a-z0-9][a-z0-9-]{0,127}$/),
   mode: z.literal("review"),
   difficulty: z.enum(["junior", "mid", "senior"]),
   status: z.enum(["ready", "draft", "needs-review"]),
@@ -45,8 +48,8 @@ const metadataSchema = z.object({
   source: z.object({
     project: z.string().min(1),
     benchmarkInstance: z.string().optional(),
-    upstreamIssue: z.string().url().optional(),
-    upstreamPullRequest: z.string().url().optional(),
+    upstreamIssue: httpUrl.optional(),
+    upstreamPullRequest: httpUrl.optional(),
     securityAdvisory: z.string().min(1).optional(),
     references: z.array(sourceLinkSchema)
   }).strict(),
@@ -190,7 +193,10 @@ for (const { dir, slug } of challengeDirectories()) {
   if (expected.canMerge && required.some((finding) => finding.blocksMerge)) fail(slug, `approve challenge contains a blocking required item`);
   if (!expected.canMerge && !requiredCore.some((finding) => finding.blocksMerge)) fail(slug, `request-changes challenge has no blocking core item`);
 
+  const ruleIds = new Set();
   for (const [index, rule] of (expected.disallowedConclusions ?? []).entries()) {
+    if (ruleIds.has(rule?.id)) fail(slug, `duplicate disallowed rule id ${rule?.id}`);
+    ruleIds.add(rule?.id);
     if (!rule || typeof rule !== "object" || !rule.id || !Array.isArray(rule.fields) || !Array.isArray(rule.match) || rule.penalty !== 10) {
       fail(slug, `disallowedConclusions.${index} is not a structured 10-point rule`);
     }
@@ -207,10 +213,31 @@ for (const skill of reviewSkills) {
   if (!usedSkills.has(skill)) fail("catalog", `skill ${skill} is not covered by any challenge`);
 }
 
+// Reuse the worker's schema and READY asset checks so CI and runtime agree.
+const { getTaskChallenge, taskChallengeManifestSchema } = await tsImport(
+  "../../src/lib/task-runner/challenge.ts", import.meta.url
+);
+const taskRoot = join(repoRoot, "challenges", "task");
+const taskDirs = readdirSync(taskRoot, { withFileTypes: true }).filter((entry) => entry.isDirectory());
+for (const { name: slug } of taskDirs) {
+  try {
+    const task = getTaskChallenge(slug);
+    if (!task) {
+      const manifest = readJson(join(taskRoot, slug, "manifest.json"));
+      taskChallengeManifestSchema.extend({
+        slug: z.literal(slug),
+        status: z.enum(["DRAFT", "NEEDS_REVIEW"])
+      }).parse(manifest);
+    }
+  } catch (error) {
+    fail(slug, `invalid task manifest or assets: ${error.message}`);
+  }
+}
+
 if (warnings.length) process.stderr.write(`${warnings.map((warning) => `warning: ${warning}`).join("\n")}\n`);
 if (errors.length) {
   process.stderr.write(`${errors.map((error) => `error: ${error}`).join("\n")}\n`);
   process.exitCode = 1;
 } else {
-  process.stdout.write(`validated ${seenSlugs.size} challenges (${warnings.length} semantic warnings)\n`);
+  process.stdout.write(`validated ${seenSlugs.size} review and ${taskDirs.length} task challenges (${warnings.length} semantic warnings)\n`);
 }
