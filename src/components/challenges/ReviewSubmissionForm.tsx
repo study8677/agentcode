@@ -77,7 +77,8 @@ export function ReviewSubmissionForm({
   onSubmit,
   onBackToEdit
 }: ReviewSubmissionFormProps) {
-  const canSubmit = Boolean(draft.mergeDecision) && draft.conclusion.trim().length >= 10;
+  const canSubmit = Boolean(draft.mergeDecision) && draft.conclusion.trim().length >= 10
+    && findings.length > 0 && findings.every((finding) => finding.problem.trim().length > 0);
 
   if (submitted && feedback && reveal) {
     return (
@@ -312,7 +313,7 @@ export function ReviewSubmissionForm({
                   <textarea
                     aria-label="问题描述"
                     onChange={(event) => onUpdateFinding(finding.id, { problem: event.target.value })}
-                    placeholder="问题描述"
+                    placeholder="问题描述（必填）"
                     rows={3}
                     value={finding.problem}
                   />
@@ -344,7 +345,7 @@ export function ReviewSubmissionForm({
               ))}
             </div>
           ) : (
-            <p className="empty-findings">点击左侧代码行号添加 finding。</p>
+            <p className="empty-findings">请点击左侧代码行号添加至少一个 finding，并填写问题描述。</p>
           )}
         </div>
 

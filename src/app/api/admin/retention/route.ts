@@ -1,11 +1,10 @@
-import { NextResponse } from "next/server";
+import { assertSameOrigin, reviewJson, authenticateReviewer, purgeExpiredReviewData, reviewDataErrorResponse } from "@/lib/review-data";
 
-import { authenticateReviewer, purgeExpiredReviewData, reviewDataErrorResponse } from "@/lib/review-data";
-
-export async function POST() {
+export async function POST(request: Request) {
   try {
+    assertSameOrigin(request);
     await authenticateReviewer();
-    return NextResponse.json(await purgeExpiredReviewData());
+    return reviewJson(await purgeExpiredReviewData());
   } catch (error) {
     return reviewDataErrorResponse(error);
   }

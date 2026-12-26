@@ -190,8 +190,13 @@ export type ReviewChallenge = {
 const reviewRoot = join(process.cwd(), "challenges", "review");
 const virtualFileNames = new Set(["PR-description.md", "task.md", "background.md"]);
 
+const slugPattern = /^[a-z0-9][a-z0-9-]{0,127}$/;
+const metadataCache = new Map<string, ReviewChallengeMetadata>();
+const challengeCache = new Map<string, ReviewChallenge>();
+let catalog: string[] | undefined;
+
 function isSafeChallengeFileName(fileName: string) {
-  return Boolean(fileName) && !fileName.includes("/") && !fileName.includes("\\") && fileName !== "." && fileName !== "..";
+  return Boolean(fileName) && fileName !== "." && !fileName.includes("..") && !/[\/\\\p{Cc}]/u.test(fileName);
 }
 
 function getFileLanguage(fileName: string): ReviewChallengeFile["language"] {
@@ -419,26 +424,34 @@ function getReviewReveal(
 }
 
 export function getReviewChallengeSlugs() {
-  return readdirSync(reviewRoot, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
+  catalog ??= readdirSync(reviewRoot, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && slugPattern.test(entry.name))
     .map((entry) => entry.name)
     .filter((slug) => existsSync(join(reviewRoot, slug, "metadata.json")))
     .sort();
+  return [...catalog];
+}
+
+// Assets are immutable for the lifetime of the server process. Only cache catalog entries.
+export function getReviewChallengeMetadata(slug: string) {
+  const cached = metadataCache.get(slug);
+  if (cached) return cached;
+  if (!slugPattern.test(slug) || !getReviewChallengeSlugs().includes(slug)) return null;
+
+  const metadataPath = join(reviewRoot, slug, "metadata.json");
+  const metadata = JSON.parse(readFileSync(metadataPath, "utf8")) as ReviewChallengeMetadata;
+  if (metadata.slug !== slug) throw new Error("Review challenge slug does not match its directory.");
+  metadataCache.set(slug, metadata);
+  return metadata;
 }
 
 export function getReviewChallenge(slug: string): ReviewChallenge | null {
-  if (!isSafeChallengeFileName(slug)) {
-    return null;
-  }
+  const cached = challengeCache.get(slug);
+  if (cached) return cached;
+  const metadata = getReviewChallengeMetadata(slug);
+  if (!metadata) return null;
 
   const dir = join(reviewRoot, slug);
-  const metadataPath = join(dir, "metadata.json");
-
-  if (!existsSync(metadataPath)) {
-    return null;
-  }
-
-  const metadata = JSON.parse(readFileSync(metadataPath, "utf8")) as ReviewChallengeMetadata;
   const files = getReviewFiles(dir, metadata);
   const expectedPath = join(dir, "expected-findings.json");
   const expected = existsSync(expectedPath)
@@ -446,16 +459,15 @@ export function getReviewChallenge(slug: string): ReviewChallenge | null {
     : null;
   const reveal = getReviewReveal(metadata, files, expected);
 
-  return { metadata, files, reveal };
+  const challenge = { metadata, files, reveal };
+  challengeCache.set(slug, challenge);
+  return challenge;
 }
 
 export function getReviewChallengeList(): Challenge[] {
   return getReviewChallengeSlugs()
-    .map((slug) => {
-      const metadataPath = join(reviewRoot, slug, "metadata.json");
-      const metadata = JSON.parse(readFileSync(metadataPath, "utf8")) as ReviewChallengeMetadata;
-      return metadata;
-    })
+    .map(getReviewChallengeMetadata)
+    .filter((metadata) => metadata !== null)
     .sort((first, second) => first.order - second.order)
     .map((metadata) => ({
       id: metadata.order.toString().padStart(3, "0"),

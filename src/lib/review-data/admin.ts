@@ -2,11 +2,19 @@ import { ReviewAttemptStatus } from "@prisma/client";
 
 import { getDb } from "@/lib/db";
 
+import { assertAttemptId } from "./attempts";
 import { ReviewDataError } from "./errors";
+import { countFinalizedSessions, MIN_FINALIZED_SESSIONS } from "./stats";
 
 export type ReviewQueueFilter = "pending" | "overdue" | "adjudicated" | "all";
 
 export async function listReviewQueue(filter: ReviewQueueFilter = "pending", limit = 100) {
+  return (await listReviewQueuePage(filter, limit)).attempts;
+}
+
+export async function listReviewQueuePage(filter: ReviewQueueFilter, limit = 100, cursor?: string) {
+  if (cursor !== undefined) assertAttemptId(cursor);
+  const pageSize = Math.min(Math.max(limit, 1), 200);
   const now = new Date();
   const where = filter === "pending"
     ? { status: ReviewAttemptStatus.PENDING }
@@ -16,12 +24,13 @@ export async function listReviewQueue(filter: ReviewQueueFilter = "pending", lim
         ? { status: ReviewAttemptStatus.ADJUDICATED }
         : {};
 
-  return getDb().reviewAttempt.findMany({
+  const attempts = await getDb().reviewAttempt.findMany({
     where,
     orderBy: filter === "adjudicated"
-      ? [{ updatedAt: "desc" }]
-      : [{ adjudicationDeadline: "asc" }, { createdAt: "asc" }],
-    take: Math.min(Math.max(limit, 1), 200),
+      ? [{ updatedAt: "desc" }, { id: "desc" }]
+      : [{ adjudicationDeadline: "asc" }, { createdAt: "asc" }, { id: "asc" }],
+    take: pageSize + 1,
+    ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
     select: {
       id: true,
       challengeSlug: true,
@@ -39,9 +48,15 @@ export async function listReviewQueue(filter: ReviewQueueFilter = "pending", lim
       }
     }
   });
+
+  return {
+    attempts: attempts.slice(0, pageSize),
+    nextCursor: attempts.length > pageSize ? attempts[pageSize - 1].id : null
+  };
 }
 
 export async function getReviewAttemptForAdmin(attemptId: string) {
+  assertAttemptId(attemptId);
   const attempt = await getDb().reviewAttempt.findUnique({
     where: { id: attemptId },
     include: { adjudication: true }
@@ -94,7 +109,7 @@ export async function getReviewMetrics() {
   const db = getDb();
   const now = new Date();
   const soon = new Date(now.getTime() + 4 * 60 * 60 * 1000);
-  const [pending, overdue, dueSoon, totalSessions, recentFinals] = await Promise.all([
+  const [pending, overdue, dueSoon, totalSessions, finalizedSessions, recentFinals] = await Promise.all([
     db.reviewAttempt.count({ where: { status: ReviewAttemptStatus.PENDING } }),
     db.reviewAttempt.count({ where: { status: ReviewAttemptStatus.PENDING, adjudicationDeadline: { lt: now } } }),
     db.reviewAttempt.count({
@@ -104,9 +119,13 @@ export async function getReviewMetrics() {
       }
     }),
     db.anonymousReviewSession.count(),
+    countFinalizedSessions(),
     db.reviewAttempt.findMany({
       where: { status: ReviewAttemptStatus.ADJUDICATED, adjudication: { isNot: null } },
-      include: { adjudication: true },
+      select: {
+        provisionalFeedback: true, adjudicationDeadline: true,
+        adjudication: { select: { finalScore: true, createdAt: true, itemResults: true } }
+      },
       orderBy: { updatedAt: "desc" },
       take: 1000
     })
@@ -146,7 +165,7 @@ export async function getReviewMetrics() {
 
   return {
     queue: { pending, overdue, dueSoon },
-    sessions: { total: totalSessions, acceptanceRatePublishable: totalSessions >= 20 },
+    sessions: { total: totalSessions, acceptanceRatePublishable: finalizedSessions >= MIN_FINALIZED_SESSIONS },
     adjudication: {
       samples: recentFinals.length,
       slaRate: recentFinals.length > 0 ? withinSla / recentFinals.length : null,

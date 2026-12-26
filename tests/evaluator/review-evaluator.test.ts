@@ -3,6 +3,7 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
+import { normalizeTiming } from "@/lib/review-data/attempts";
 import { getReviewChallenge, getReviewChallengeSlugs } from "../../src/lib/challenges/review";
 import {
   ReviewDraftValidationError,
@@ -61,6 +62,46 @@ describe("review evaluator v2 adversarial behavior", () => {
   const challenge = getReviewChallenge("013-requests-urllib3-exception-boundary");
   if (!challenge) throw new Error("Missing approve challenge");
   const strong = loadFixture(challenge.metadata.slug, "strong-en.json").draft;
+
+  it.each(["toString", "constructor", "__proto__"])("rejects inherited file keys (%s)", (fileName) => {
+    const draft = { ...strong, findings: [{ ...strong.findings[0], fileName, lineNumber: 999_999 }] };
+    expect(validateReviewDraft(draft, challenge.reveal)).toContainEqual(expect.objectContaining({ code: "unknown_file" }));
+  });
+
+  it("reassigns a shared finding to maximize total weight instead of choosing greedily", () => {
+    const first = strong.findings[0];
+    const template = challenge.reveal.requiredFindings[0];
+    const feedback = scoreReviewDraft({
+      ...strong,
+      findings: [
+        { ...first, id: "shared", problem: "alpha beta", evidence: "extra" },
+        { ...first, id: "single", problem: "alpha", evidence: "" }
+      ]
+    }, challenge.metadata.scoringHints, {
+      ...challenge.reveal,
+      requiredFindings: [
+        { ...template, id: "a", criteria: { problem: [["alpha"]], evidence: [["extra"]] } },
+        { ...template, id: "b", criteria: { problem: [["beta"]] } }
+      ]
+    });
+    expect(feedback.matchedItems.map((item) => item.findingId)).toEqual(["single", "shared"]);
+  });
+
+  it.each([12, 20, 40])("optimally matches dense %i-item rubrics with 20 findings", (size) => {
+    const findings = Array.from({ length: 20 }, (_, i) => ({
+      ...strong.findings[0], id: `f${i}`, problem: "shared", impact: `impact${i}`
+    }));
+    const requiredFindings = Array.from({ length: size }, (_, i) => ({
+      ...challenge.reveal.requiredFindings[0], id: `r${i}`,
+      criteria: { problem: [["shared"]], impact: [[`impact${i}`]] }
+    }));
+    const result = scoreReviewDraft({ ...strong, findings }, challenge.metadata.scoringHints, {
+      ...challenge.reveal, requiredFindings, optionalFindings: []
+    });
+    expect(result.matchedItems.map((item) => item.findingId)).toEqual(
+      requiredFindings.map((_, index) => findings[index]?.id ?? null)
+    );
+  });
 
   it("does not let one finding satisfy two required rubric items", () => {
     const [first, second] = strong.findings;
@@ -131,8 +172,29 @@ describe("challenge loading and versioning", () => {
       const first = getReviewChallenge(slug);
       const second = getReviewChallenge(slug);
       expect(first).not.toBeNull();
+      expect(first).toBe(second);
       expect(first?.reveal.challengeVersion).toBe(second?.reveal.challengeVersion);
       expect(first?.reveal.requiredFindings.every((finding) => finding.kind && finding.criteria && finding.anchors?.length)).toBe(true);
     }
   });
+});
+
+describe("client timing telemetry", () => {
+  it("preserves older drafts and tolerates a fast clock", () => {
+    const durationMs = 14 * 86_400_000;
+    const startedAt = new Date(Date.now() - durationMs);
+    expect(normalizeTiming({ startedAt: startedAt.toISOString(), durationMs })).toEqual({ startedAt, durationMs });
+    const skewed = normalizeTiming({ startedAt: new Date(Date.now() + 5 * 60_000) });
+    expect(skewed.startedAt?.getTime()).toBeLessThanOrEqual(Date.now());
+  });
+
+  it("discards invalid dates and durations without blocking a review", () => {
+    expect(normalizeTiming({ startedAt: "bad", durationMs: -1 })).toEqual({ startedAt: null, durationMs: null });
+    expect(normalizeTiming({ startedAt: new Date(Date.now() + 86_400_000), durationMs: Infinity }))
+      .toEqual({ startedAt: null, durationMs: null });
+  });
+});
+
+it.each(["../review", "bad\\slug", "a..b", "a/b", "bad\n", "bad\0slug"])("rejects unsafe slug %j", (slug) => {
+  expect(getReviewChallenge(slug)).toBeNull();
 });

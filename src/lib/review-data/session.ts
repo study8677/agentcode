@@ -5,11 +5,12 @@ import type { AnonymousReviewSession } from "@prisma/client";
 import { getDb } from "@/lib/db";
 
 import { ReviewDataError } from "./errors";
+import { hasPrismaCode } from "./transaction";
 
 export const REVIEW_SESSION_COOKIE = "agentcode_review_session";
 export const REVIEW_SESSION_MAX_AGE_SECONDS = 365 * 24 * 60 * 60;
 
-function readCookie(request: Request, name: string): string | null {
+function readSessionToken(request: Request): string | null {
   const raw = request.headers.get("cookie");
 
   if (!raw) {
@@ -19,9 +20,10 @@ function readCookie(request: Request, name: string): string | null {
   for (const part of raw.split(";")) {
     const [cookieName, ...cookieValue] = part.trim().split("=");
 
-    if (cookieName === name) {
+    if (cookieName === REVIEW_SESSION_COOKIE) {
       try {
-        return decodeURIComponent(cookieValue.join("="));
+        const token = decodeURIComponent(cookieValue.join("="));
+        return token.length >= 32 && token.length <= 128 ? token : null;
       } catch {
         return null;
       }
@@ -39,16 +41,18 @@ function issueToken() {
   return randomBytes(32).toString("base64url");
 }
 
-export function reviewSessionSetCookie(token: string) {
+function sessionCookie(token: string, maxAge: number) {
   const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
 
-  return `${REVIEW_SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${REVIEW_SESSION_MAX_AGE_SECONDS}${secure}`;
+  return `${REVIEW_SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}`;
+}
+
+export function reviewSessionSetCookie(token: string) {
+  return sessionCookie(token, REVIEW_SESSION_MAX_AGE_SECONDS);
 }
 
 export function reviewSessionClearCookie() {
-  const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
-
-  return `${REVIEW_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure}`;
+  return sessionCookie("", 0);
 }
 
 export type ResolvedReviewSession = {
@@ -57,9 +61,9 @@ export type ResolvedReviewSession = {
 };
 
 export async function getReviewSession(request: Request, options: { touch?: boolean } = {}) {
-  const token = readCookie(request, REVIEW_SESSION_COOKIE);
+  const token = readSessionToken(request);
 
-  if (!token || token.length < 32 || token.length > 128) {
+  if (!token) {
     return null;
   }
 
@@ -72,11 +76,19 @@ export async function getReviewSession(request: Request, options: { touch?: bool
     return null;
   }
 
-  if (options.touch !== false) {
-    return db.anonymousReviewSession.update({
-      where: { id: session.id },
-      data: { lastSeenAt: new Date() }
-    });
+  const now = new Date();
+  const cutoff = new Date(now.getTime() - 5 * 60_000);
+  if (options.touch !== false && session.lastSeenAt < cutoff) {
+    try {
+      return await db.anonymousReviewSession.update({
+        where: { id: session.id, tokenHash: session.tokenHash, lastSeenAt: { lt: cutoff } },
+        data: { lastSeenAt: now }
+      });
+    } catch (error) {
+      if (!hasPrismaCode(error, "P2025")) throw error;
+      // A concurrent poll touched the session, or it was rotated/deleted.
+      return db.anonymousReviewSession.findUnique({ where: { tokenHash: session.tokenHash } });
+    }
   }
 
   return session;
@@ -109,12 +121,9 @@ export async function requireReviewSession(request: Request) {
 }
 
 export async function deleteReviewSession(request: Request) {
-  const session = await getReviewSession(request, { touch: false });
+  const token = readSessionToken(request);
+  if (!token) return { deleted: false };
 
-  if (!session) {
-    return { deleted: false };
-  }
-
-  await getDb().anonymousReviewSession.delete({ where: { id: session.id } });
-  return { deleted: true };
+  const result = await getDb().anonymousReviewSession.deleteMany({ where: { tokenHash: hashToken(token) } });
+  return { deleted: result.count > 0 };
 }

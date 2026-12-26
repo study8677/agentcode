@@ -1,49 +1,22 @@
-import { ReviewAttemptStatus } from "@prisma/client";
-import { NextResponse } from "next/server";
-
-import { getDb } from "@/lib/db";
-import { reviewDataErrorResponse } from "@/lib/review-data/http";
+import { isReviewPersistenceEnabled, reviewDataErrorResponse, reviewJson } from "@/lib/review-data/http";
+import { getReviewStats } from "@/lib/review-data/stats";
 
 export const dynamic = "force-dynamic";
 
+let cached: { expires: number; stats: ReturnType<typeof getReviewStats> } | undefined;
+
 export async function GET() {
+  if (!isReviewPersistenceEnabled()) {
+    return reviewJson({ publishable: false, totalSessions: 0, acceptanceRates: {} });
+  }
+
   try {
-    const db = getDb();
-    const totalSessions = await db.anonymousReviewSession.count();
-
-    if (totalSessions < 20) {
-      return NextResponse.json({ publishable: false, totalSessions, acceptanceRates: {} });
+    if (!cached || cached.expires <= Date.now()) {
+      cached = { expires: Date.now() + 60_000, stats: getReviewStats() };
     }
-
-    const attempts = await db.reviewAttempt.findMany({
-      where: {
-        isFirstAttempt: true,
-        status: ReviewAttemptStatus.ADJUDICATED,
-        adjudication: { isNot: null }
-      },
-      select: {
-        challengeSlug: true,
-        adjudication: { select: { finalScore: true } }
-      }
-    });
-    const totals = new Map<string, { accepted: number; total: number }>();
-
-    for (const attempt of attempts) {
-      if (!attempt.adjudication) continue;
-      const current = totals.get(attempt.challengeSlug) ?? { accepted: 0, total: 0 };
-      current.total += 1;
-      current.accepted += attempt.adjudication.finalScore >= 80 ? 1 : 0;
-      totals.set(attempt.challengeSlug, current);
-    }
-
-    return NextResponse.json({
-      publishable: true,
-      totalSessions,
-      acceptanceRates: Object.fromEntries(
-        [...totals].map(([slug, value]) => [slug, Math.round(value.accepted / value.total * 1_000) / 10])
-      )
-    });
+    return reviewJson(await cached.stats);
   } catch (error) {
+    cached = undefined;
     return reviewDataErrorResponse(error);
   }
 }

@@ -3,7 +3,7 @@ import GitHub from "next-auth/providers/github";
 
 import { ReviewDataError } from "./errors";
 
-function adminEnabled() {
+export function isReviewAdminEnabled() {
   return process.env.REVIEW_ADMIN_ENABLED === "true";
 }
 
@@ -26,7 +26,7 @@ export const { handlers: reviewerAuthHandlers, auth: reviewerAuth } = NextAuth({
   session: { strategy: "jwt", maxAge: 12 * 60 * 60 },
   callbacks: {
     async signIn({ account }) {
-      return adminEnabled()
+      return isReviewAdminEnabled()
         && account?.provider === "github"
         && typeof account.providerAccountId === "string"
         && isAllowedReviewer(account.providerAccountId);
@@ -47,7 +47,7 @@ export const { handlers: reviewerAuthHandlers, auth: reviewerAuth } = NextAuth({
 });
 
 export async function authenticateReviewer() {
-  if (!adminEnabled()) {
+  if (!isReviewAdminEnabled()) {
     throw new ReviewDataError("ADMIN_DISABLED", "Review administration is disabled.", 404);
   }
 

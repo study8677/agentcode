@@ -1,6 +1,6 @@
 import { ReviewAttemptStatus } from "@prisma/client";
 
-import { getReviewChallenge, getReviewChallengeList } from "@/lib/challenges/review";
+import { getReviewChallengeMetadata, getReviewChallengeList } from "@/lib/challenges/review";
 import { getDb } from "@/lib/db";
 
 type SkillProfile = {
@@ -13,8 +13,7 @@ type SkillProfile = {
 type RoutableChallenge = ReturnType<typeof getReviewChallengeList>[number] & { href: string };
 
 function challengeSkills(slug: string) {
-  const challenge = getReviewChallenge(slug);
-  const metadata = challenge?.metadata as { skills?: string[]; tags?: string[] } | undefined;
+  const metadata = getReviewChallengeMetadata(slug);
 
   return metadata?.skills?.filter(Boolean) ?? metadata?.tags ?? [];
 }
@@ -55,8 +54,12 @@ function dimensionScoreForSkill(itemResults: unknown, skill: string, fallback: n
 export async function getReviewProfile(sessionId: string) {
   const attempts = await getDb().reviewAttempt.findMany({
     where: { sessionId },
-    include: { adjudication: true },
-    orderBy: [{ challengeSlug: "asc" }, { attemptNumber: "asc" }]
+    select: {
+      id: true, challengeSlug: true, attemptNumber: true, isFirstAttempt: true, status: true,
+      provisionalFeedback: true, adjudicationDeadline: true, createdAt: true,
+      adjudication: { select: { finalScore: true, itemResults: true } }
+    },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }]
   });
   const firstAttempts = attempts.filter((attempt) => attempt.isFirstAttempt);
   const finalizedFirstAttempts = firstAttempts.filter(
@@ -132,8 +135,7 @@ export async function getReviewProfile(sessionId: string) {
       ? { slug: next.href.split("/").pop(), title: next.title, difficulty: next.difficulty, href: next.href }
       : null,
     recentAttempts: attempts
-      .slice(-10)
-      .reverse()
+      .slice(0, 10)
       .map((attempt) => ({
         attemptId: attempt.id,
         challengeSlug: attempt.challengeSlug,
