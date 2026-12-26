@@ -10,13 +10,7 @@ const PREFLIGHT_OUTPUT_BYTES = 64 * 1024;
 async function runDockerPreflight(args: string[]): Promise<string> {
   const result = await runCapturedProcess("docker", args, {
     timeoutMs: PREFLIGHT_TIMEOUT_MS,
-    maxOutputBytes: PREFLIGHT_OUTPUT_BYTES,
-    env: {
-      DOCKER_HOST: process.env.DOCKER_HOST,
-      HOME: process.env.HOME,
-      NODE_ENV: process.env.NODE_ENV,
-      PATH: process.env.PATH
-    }
+    maxOutputBytes: PREFLIGHT_OUTPUT_BYTES
   });
 
   if (result.exitCode !== 0 || result.timedOut || result.outputLimitExceeded) {

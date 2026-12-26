@@ -79,10 +79,12 @@ function assertDirectoryInsideChallenge(rootDirectory: string, relativeDirectory
     throw new Error("Task challenge directory escapes its root.");
   }
 
-  const stat = lstatSync(resolved);
-
-  if (!stat.isDirectory() || stat.isSymbolicLink()) {
-    throw new Error(`Task challenge directory must be a real directory: ${relativeDirectory}`);
+  let current = rootDirectory;
+  for (const segment of relativeDirectory.split("/")) {
+    current = path.join(current, segment);
+    if (!lstatSync(current).isDirectory()) {
+      throw new Error(`Task challenge directory must be a real directory: ${relativeDirectory}`);
+    }
   }
 
   return resolved;
@@ -148,8 +150,11 @@ export function getTaskChallenge(slug: string): TaskChallenge | null {
     throw new Error("Task challenge root must be a real directory.");
   }
 
+  if (!lstatSync(manifestPath).isFile()) throw new Error("Task manifest must be a regular file.");
   const manifestContents = readFileSync(manifestPath, "utf8");
-  const manifest = taskChallengeManifestSchema.parse(JSON.parse(manifestContents) as unknown);
+  const data = JSON.parse(manifestContents) as { status?: unknown };
+  if (data.status === "DRAFT" || data.status === "NEEDS_REVIEW") return null;
+  const manifest = taskChallengeManifestSchema.parse(data);
 
   if (manifest.slug !== slug) {
     throw new Error(`Task challenge directory and manifest slug disagree: ${slug}`);
@@ -166,4 +171,9 @@ export function getTaskChallenge(slug: string): TaskChallenge | null {
     starterDirectory,
     hiddenDirectory
   };
+}
+
+export function listReadyTaskChallenges(): TaskChallenge[] {
+  const root = path.join(process.cwd(), "challenges", "task");
+  return readdirSync(root).sort().map(getTaskChallenge).filter((challenge) => challenge !== null);
 }

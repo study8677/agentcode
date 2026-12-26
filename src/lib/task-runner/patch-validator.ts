@@ -6,22 +6,11 @@ import { TASK_PATCH_MAX_BYTES } from "./types";
 
 const MAX_PATCH_FILES = 20;
 const MAX_PATCH_LINE_BYTES = 64 * 1024;
-const BINARY_MARKERS = ["GIT binary patch", "Binary files ", "literal ", "delta "];
 
 export type ValidatedPatch = {
   bytes: number;
   hash: string;
   paths: string[];
-};
-
-type PatchSection = {
-  diffOldPath: string;
-  diffNewPath: string;
-  oldPath: string | null;
-  newPath: string | null;
-  sawOldHeader: boolean;
-  sawNewHeader: boolean;
-  sawHunk: boolean;
 };
 
 function invalidPatch(message: string, code: "INVALID_PATCH" | "UNSAFE_PATCH" = "INVALID_PATCH"): never {
@@ -43,80 +32,53 @@ function pathMatches(pattern: string, candidate: string): boolean {
   return candidate === pattern;
 }
 
-function normalizePatchPath(rawValue: string, expectedPrefix?: "a/" | "b/"): string | null {
-  const value = rawValue.split("\t", 1)[0];
-
-  if (value === "/dev/null") {
-    return null;
-  }
-
+export function assertEditablePath(candidate: string, editablePaths: readonly string[]): void {
+  const components = candidate.toLowerCase().split("/");
   if (
-    !value
-    || value.startsWith('"')
-    || value.includes("\\")
-    || /[\u0000-\u001f\u007f]/.test(value)
-    || value.includes(" ")
+    !candidate || /[\s"\\\p{Cc}]/u.test(candidate)
+    || path.win32.isAbsolute(candidate)
+    || components.some((part) => ["", ".", "..", ".git", ".gitmodules"].includes(part))
+    || path.posix.normalize(candidate) !== candidate
+    || !editablePaths.some((pattern) => pathMatches(pattern, candidate))
   ) {
-    invalidPatch("Quoted, whitespace, control-character, or backslash paths are not accepted.", "UNSAFE_PATCH");
+    invalidPatch("Unsafe path or path outside the challenge allowlist.", "UNSAFE_PATCH");
   }
-
-  if (expectedPrefix && !value.startsWith(expectedPrefix)) {
-    invalidPatch(`Patch path must use the ${expectedPrefix} git prefix.`, "UNSAFE_PATCH");
-  }
-
-  const withoutPrefix = value.startsWith("a/") || value.startsWith("b/") ? value.slice(2) : value;
-  const components = withoutPrefix.split("/");
-
-  if (
-    !withoutPrefix
-    || path.posix.isAbsolute(withoutPrefix)
-    || components.some((component) => component === "" || component === "." || component === "..")
-    || components.some((component) => component.toLowerCase() === ".git")
-    || path.posix.normalize(withoutPrefix) !== withoutPrefix
-  ) {
-    invalidPatch("Absolute paths, traversal, .git paths, and non-normalized paths are forbidden.", "UNSAFE_PATCH");
-  }
-
-  if (withoutPrefix === ".gitmodules") {
-    invalidPatch("Submodule metadata cannot be changed.", "UNSAFE_PATCH");
-  }
-
-  return withoutPrefix;
 }
 
-function parseDiffHeader(line: string): [string, string] {
-  const tokens = line.slice("diff --git ".length).split(" ");
+const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$/;
+const NO_NEWLINE = "\\ No newline at end of file";
 
-  if (tokens.length !== 2 || !tokens[0] || !tokens[1]) {
-    invalidPatch("Only unquoted canonical git diff headers are accepted.");
+function readHunk(lines: string[], cursor: number): number {
+  const match = HUNK_HEADER.exec(lines[cursor++]);
+  if (!match || match.slice(1).some((n) => n !== undefined && Number(n) > 2_147_483_647)) {
+    invalidPatch("Invalid hunk header.");
   }
+  let oldRemaining = Number(match[2] ?? 1);
+  let newRemaining = Number(match[4] ?? 1);
+  let changed = false;
 
-  const oldPath = normalizePatchPath(tokens[0], "a/");
-  const newPath = normalizePatchPath(tokens[1], "b/");
-
-  if (!oldPath || !newPath) {
-    invalidPatch("The diff --git header cannot use /dev/null.");
+  while (oldRemaining || newRemaining) {
+    switch (lines[cursor++]?.[0]) {
+      case " ":
+        oldRemaining--;
+        newRemaining--;
+        break;
+      case "-":
+        oldRemaining--;
+        changed = true;
+        break;
+      case "+":
+        newRemaining--;
+        changed = true;
+        break;
+      default:
+        invalidPatch("Incomplete or malformed hunk body.");
+    }
+    if (oldRemaining < 0 || newRemaining < 0) invalidPatch("Hunk exceeds its declared line counts.");
+    if (lines[cursor] === NO_NEWLINE) cursor++;
   }
-
-  return [oldPath, newPath];
-}
-
-function finalizeSection(section: PatchSection | null): void {
-  if (!section) {
-    return;
-  }
-
-  if (!section.sawOldHeader || !section.sawNewHeader || !section.sawHunk) {
-    invalidPatch("Each changed file must contain canonical ---, +++, and @@ headers.");
-  }
-
-  if (section.oldPath && section.oldPath !== section.diffOldPath) {
-    invalidPatch("The old file header does not match the diff header.");
-  }
-
-  if (section.newPath && section.newPath !== section.diffNewPath) {
-    invalidPatch("The new file header does not match the diff header.");
-  }
+  if (!changed) invalidPatch("A hunk must contain changes.");
+  return cursor;
 }
 
 export function validateUnifiedDiff(patch: string, editablePaths: readonly string[]): ValidatedPatch {
@@ -130,99 +92,56 @@ export function validateUnifiedDiff(patch: string, editablePaths: readonly strin
     invalidPatch("Patch cannot be empty.");
   }
 
-  if (patch.includes("\0")) {
-    invalidPatch("NUL bytes and binary patches are forbidden.", "UNSAFE_PATCH");
+  if (/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(patch)) {
+    invalidPatch("Control characters and binary patches are forbidden.", "UNSAFE_PATCH");
   }
 
   if (editablePaths.length === 0) {
     throw new Error("Task challenge must declare at least one editable path.");
   }
 
-  const lines = patch.replace(/\r\n/g, "\n").split("\n");
-  let section: PatchSection | null = null;
-  let sectionCount = 0;
+  const lines = patch.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  if (lines.some((line) => Buffer.byteLength(line) > MAX_PATCH_LINE_BYTES)) {
+    invalidPatch("Patch contains an excessively long line.", "UNSAFE_PATCH");
+  }
+
   const touchedPaths = new Set<string>();
-
-  for (const line of lines) {
-    if (Buffer.byteLength(line, "utf8") > MAX_PATCH_LINE_BYTES) {
-      invalidPatch("Patch contains an excessively long line.", "UNSAFE_PATCH");
+  let cursor = 0;
+  while (cursor < lines.length) {
+    const header = /^diff --git a\/(\S+) b\/(\S+)$/.exec(lines[cursor++]);
+    if (!header || header[1] !== header[2]) {
+      invalidPatch("Expected a canonical diff --git section without renames.", "UNSAFE_PATCH");
     }
-
-    if (BINARY_MARKERS.some((marker) => line.startsWith(marker))) {
-      invalidPatch("Binary patches are forbidden.", "UNSAFE_PATCH");
+    const file = header[1];
+    assertEditablePath(file, editablePaths);
+    if (touchedPaths.has(file) || touchedPaths.size >= MAX_PATCH_FILES) {
+      invalidPatch("Too many files or duplicate patch section.", "UNSAFE_PATCH");
     }
+    touchedPaths.add(file);
 
-    if (/^(?:new file mode|old mode|new mode)\s+(?:120000|160000)$/.test(line) || line.startsWith("Subproject commit ")) {
-      invalidPatch("Symlink and submodule changes are forbidden.", "UNSAFE_PATCH");
+    let oldFile = "a/" + file;
+    let newFile = "b/" + file;
+    if (lines[cursor] === "new file mode 100644") {
+      oldFile = "/dev/null";
+      cursor++;
+    } else if (lines[cursor] === "deleted file mode 100644") {
+      newFile = "/dev/null";
+      cursor++;
+    } else if (lines[cursor] === "old mode 100644" && lines[cursor + 1] === "new mode 100644") {
+      cursor += 2;
     }
+    if (/^index [a-f0-9]{1,64}\.\.[a-f0-9]{1,64}(?: 100644)?$/.test(lines[cursor])) cursor++;
 
-    if (/^(?:rename|copy) (?:from|to) /.test(line) || line.startsWith("diff --cc ") || line.startsWith("diff --combined ")) {
-      invalidPatch("Rename, copy, and combined diffs are not accepted.", "UNSAFE_PATCH");
+    if (lines[cursor++] !== "--- " + oldFile || lines[cursor++] !== "+++ " + newFile) {
+      invalidPatch("Unsupported metadata, file mode, or mismatched file headers.", "UNSAFE_PATCH");
     }
-
-    if (line.startsWith("diff --git ")) {
-      finalizeSection(section);
-      const [diffOldPath, diffNewPath] = parseDiffHeader(line);
-      sectionCount += 1;
-
-      if (sectionCount > MAX_PATCH_FILES) {
-        invalidPatch(`Patch may change at most ${MAX_PATCH_FILES} files.`, "UNSAFE_PATCH");
-      }
-
-      section = {
-        diffOldPath,
-        diffNewPath,
-        oldPath: null,
-        newPath: null,
-        sawOldHeader: false,
-        sawNewHeader: false,
-        sawHunk: false
-      };
-      continue;
+    if (lines[cursor]?.startsWith("--- ") || lines[cursor]?.startsWith("+++ ")) {
+      invalidPatch("Duplicate file headers are forbidden.", "UNSAFE_PATCH");
     }
-
-    if (!section) {
-      if (line && !line.startsWith("From ") && !line.startsWith("Subject: ")) {
-        invalidPatch("Patch must start with a canonical diff --git section.");
-      }
-      continue;
-    }
-
-    if (!section.sawHunk && line.startsWith("--- ")) {
-      section.oldPath = normalizePatchPath(line.slice(4), "a/");
-      section.sawOldHeader = true;
-      continue;
-    }
-
-    if (!section.sawHunk && line.startsWith("+++ ")) {
-      section.newPath = normalizePatchPath(line.slice(4), "b/");
-      section.sawNewHeader = true;
-      continue;
-    }
-
-    if (line.startsWith("@@ ")) {
-      section.sawHunk = true;
-    }
-  }
-
-  finalizeSection(section);
-
-  if (!section || sectionCount === 0) {
-    invalidPatch("A unified diff with at least one changed file is required.");
-  }
-
-  for (const current of lines) {
-    if (current.startsWith("diff --git ")) {
-      const [oldPath, newPath] = parseDiffHeader(current);
-      touchedPaths.add(oldPath);
-      touchedPaths.add(newPath);
-    }
-  }
-
-  for (const touchedPath of touchedPaths) {
-    if (!editablePaths.some((pattern) => pathMatches(pattern, touchedPath))) {
-      invalidPatch(`Patch path is outside the challenge allowlist: ${touchedPath}`, "UNSAFE_PATCH");
-    }
+    do {
+      cursor = readHunk(lines, cursor);
+    } while (lines[cursor]?.startsWith("@@ "));
   }
 
   return {

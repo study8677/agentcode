@@ -80,3 +80,61 @@ new mode 160000
 `, "UNSAFE_PATCH");
   });
 });
+
+const header = "diff --git a/src/slug.ts b/src/slug.ts\n";
+const files = "--- a/src/slug.ts\n+++ b/src/slug.ts\n";
+const body = "@@ -1 +1 @@\n-old\n+new\n";
+
+describe("strict patch grammar", () => {
+  it("tracks context, implicit counts, zero ranges, header-like content and newline markers", () => {
+    const patch = header + "index abcd..1234 100644\n" + files
+      + "@@ -1,2 +1,2 @@ context\n same\n--- old\n+++ new\n"
+      + "@@ -8,0 +9 @@\n+added\n"
+      + "@@ -10 +11 @@\n-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file\n";
+    expect(validateUnifiedDiff(patch, ["src/*"]).paths).toEqual(["src/slug.ts"]);
+  });
+
+  it("permits regular creations and deletions with matching /dev/null headers", () => {
+    const add = header + "new file mode 100644\n--- /dev/null\n+++ b/src/slug.ts\n@@ -0,0 +1 @@\n+new\n";
+    const del = "diff --git a/src/b b/src/b\ndeleted file mode 100644\n--- a/src/b\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n";
+    expect(validateUnifiedDiff(add + del, ["src/**"]).paths).toEqual(["src/b", "src/slug.ts"]);
+  });
+
+  it.each([
+    "@@ -2,2 +1 @@\n-old\n+new\n",
+    "@@ -1 +1 @@\n-a\n-b\n+c\n",
+    "@@ -1 +1 @@\n-a\n+b\n+c\n",
+    "@@ -0,0 +0,0 @@\n", "@@ -1 +1 @@\n\\ No newline at end of file\n-a\n+b\n",
+    "@@ -1 +1 @@\n-a\n?oops\n+b\n", "@@ -1 +1 @@\n-a\n+bad\0\n",
+    "@@ -1 +1 @@\n-a\n+bad\u001b\n"
+  ])("rejects malformed hunks %#", (hunk) => {
+    expect(() => validateUnifiedDiff(header + files + hunk, ["src/slug.ts"])).toThrow(TaskRunnerError);
+  });
+
+  it.each(["tests/slug.test.ts", "package.json", "src/slug.ts"])("rejects trailing traditional headers for %s", (file) => {
+    const traditional = `--- a/${file}\n+++ b/${file}\n` + body;
+    expectPatchError(VALID_TASK_PATCH + traditional, "UNSAFE_PATCH");
+    expectPatchError(header + files + traditional + body, "UNSAFE_PATCH");
+  });
+
+  it.each(["0120000", "120000", "120755", "120000 ", "100755", "160000", "100644 ", "0100644", "100644\t"])(
+    "allows no mode variants (%s)", (mode) => {
+      for (const prefix of ["new file mode", "deleted file mode", "old mode", "new mode", "index abc..def"]) {
+        expectPatchError(header + prefix + " " + mode + "\n" + files + body, "UNSAFE_PATCH");
+      }
+    }
+  );
+
+  it.each(["GIT binary patch", "Binary files a and b differ", "rename from a", "copy to b", "literal 3"])(
+    "rejects unsupported metadata %s", (metadata) => {
+      expectPatchError(header + metadata + "\n" + files + body, "UNSAFE_PATCH");
+    }
+  );
+
+  it.each(["/etc/file", "C:/file", "src/../file", "src/./file", "src/\tfile", "src/a\u007f", "src/.git/config"])(
+    "rejects unsafe paths even with a matching allowlist %#", (file) => {
+      const patch = VALID_TASK_PATCH.replaceAll("src/slug.ts", file);
+      expect(() => validateUnifiedDiff(patch, [file])).toThrow(TaskRunnerError);
+    }
+  );
+});

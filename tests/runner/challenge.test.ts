@@ -1,6 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
-import { getTaskChallenge } from "../../src/lib/task-runner/challenge";
+import { describe, expect, it, vi } from "vitest";
+
+import { getTaskChallenge, listReadyTaskChallenges } from "../../src/lib/task-runner/challenge";
 
 describe("Task challenge loader", () => {
   it("loads the READY Alpha challenge with a content-derived version", () => {
@@ -16,4 +20,28 @@ describe("Task challenge loader", () => {
     expect(getTaskChallenge("../../etc")).toBeNull();
     expect(getTaskChallenge("missing-task")).toBeNull();
   });
+});
+
+it("discovers all READY challenges, skips drafts and rejects symlinked manifests", async () => {
+  const { manifest } = getTaskChallenge("001-typescript-slug-normalization")!;
+  const temp = await mkdtemp(path.join(tmpdir(), "task-challenges-"));
+  const root = path.join(temp, "challenges/task");
+  try {
+    for (const slug of ["alpha", "beta", "draft"]) {
+      const directory = path.join(root, slug);
+      await mkdir(path.join(directory, manifest.starterDirectory), { recursive: true });
+      await mkdir(path.join(directory, manifest.hiddenDirectory), { recursive: true });
+      await writeFile(path.join(directory, "manifest.json"), JSON.stringify({
+        ...manifest, slug, status: slug === "draft" ? "DRAFT" : "READY"
+      }));
+    }
+    vi.spyOn(process, "cwd").mockReturnValue(temp);
+    expect(listReadyTaskChallenges().map((c) => c.manifest.slug)).toEqual(["alpha", "beta"]);
+    await mkdir(path.join(root, "invalid"));
+    await symlink("../alpha/manifest.json", path.join(root, "invalid/manifest.json"));
+    expect(listReadyTaskChallenges).toThrow(/regular file/);
+  } finally {
+    vi.restoreAllMocks();
+    await rm(temp, { recursive: true, force: true });
+  }
 });

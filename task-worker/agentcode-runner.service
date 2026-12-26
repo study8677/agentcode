@@ -14,6 +14,12 @@ Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
 ProtectSystem=strict
+RuntimeDirectory=agentcode-runner
+RuntimeDirectoryMode=0700
+ReadWritePaths=/run/agentcode-runner
+Environment=TMPDIR=/run/agentcode-runner
+TimeoutStopSec=150
+KillMode=mixed
 ProtectHome=read-only
 ProtectKernelTunables=true
 ProtectKernelModules=true

@@ -1,10 +1,9 @@
 import { createHash } from "node:crypto";
-import { spawn } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { getTaskChallenge } from "../src/lib/task-runner/challenge";
 import { buildRootlessDockerCommand } from "../src/lib/task-runner/docker-command";
 import { sanitizeTaskLog } from "../src/lib/task-runner/logs";
-import { validateUnifiedDiff } from "../src/lib/task-runner/patch-validator";
 import {
   TASK_LOG_MAX_BYTES,
   TASK_RUN_TIMEOUT_MS,
@@ -19,7 +18,7 @@ import { createTaskWorkspace, removeTaskWorkspace, type TaskWorkspace } from "./
 const RAW_OUTPUT_LIMIT_BYTES = TASK_LOG_MAX_BYTES + 64 * 1024;
 
 export interface TaskExecutor {
-  execute(run: ClaimedTaskRun): Promise<CompleteTaskRunInput>;
+  execute(run: ClaimedTaskRun, signal?: AbortSignal): Promise<CompleteTaskRunInput>;
 }
 
 function currentWorkerIdentity(): { uid: number; gid: number } {
@@ -33,12 +32,20 @@ function currentWorkerIdentity(): { uid: number; gid: number } {
   return { uid, gid };
 }
 
-function killContainer(containerName: string): void {
-  const child = spawn("docker", ["kill", containerName], {
-    shell: false,
-    stdio: "ignore"
-  });
-  child.unref();
+async function removeContainer(name: string): Promise<void> {
+  // A stopped CLI can race daemon-side creation or automatic removal. Recheck once.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await runCapturedProcess("docker", ["rm", "-f", name], {
+      timeoutMs: 5000,
+      maxOutputBytes: 16 * 1024
+    });
+    if (!result.timedOut && !result.outputLimitExceeded) {
+      if (result.exitCode === 0) return;
+      if (attempt === 1 && result.output.includes("No such container")) return;
+    }
+    if (attempt === 0) await delay(500);
+  }
+  throw new Error("Failed to remove task container.");
 }
 
 function skippedChecks(
@@ -55,7 +62,7 @@ function skippedChecks(
 }
 
 export class DockerTaskExecutor implements TaskExecutor {
-  async execute(run: ClaimedTaskRun): Promise<CompleteTaskRunInput> {
+  async execute(run: ClaimedTaskRun, signal?: AbortSignal): Promise<CompleteTaskRunInput> {
     const startedAt = Date.now();
     const checks: TaskCheckResult[] = [];
     const logParts: string[] = [];
@@ -70,17 +77,16 @@ export class DockerTaskExecutor implements TaskExecutor {
         throw new Error("Queued task challenge version is no longer available.");
       }
 
-      const validatedPatch = validateUnifiedDiff(run.patch, challenge.manifest.editablePaths);
       const actualPatchHash = createHash("sha256").update(run.patch, "utf8").digest("hex");
 
-      if (validatedPatch.hash !== run.patchHash || actualPatchHash !== run.patchHash) {
+      if (actualPatchHash !== run.patchHash) {
         throw new Error("Queued patch hash does not match its stored content.");
       }
 
       workspace = await createTaskWorkspace(challenge);
 
       try {
-        const gitOutput = await validateAndApplyPatch(workspace.root, run.patch);
+        const gitOutput = await validateAndApplyPatch(workspace.root, run.patch, challenge.manifest.editablePaths);
         checks.push({ id: "patch-apply", kind: "public", status: "passed", exitCode: 0, durationMs: 0 });
         logParts.push("[patch-apply]\n", gitOutput, "\n");
       } catch (error) {
@@ -103,7 +109,8 @@ export class DockerTaskExecutor implements TaskExecutor {
           break;
         }
 
-        const containerName = `agentcode-${run.id.replace(/[^a-zA-Z0-9_.-]/g, "-").slice(0, 64)}-${index}`;
+        signal?.throwIfAborted();
+        const containerName = `agentcode-${run.id}-${index}`;
         const dockerCommand = buildRootlessDockerCommand({
           image: challenge.manifest.image,
           workspacePath: workspace.root,
@@ -117,14 +124,20 @@ export class DockerTaskExecutor implements TaskExecutor {
             destination: "/workspace/.agentcode-hidden"
           }] : []
         });
-        const commandResult = await runCapturedProcess(dockerCommand.command, dockerCommand.args, {
-          timeoutMs: dockerCommand.timeoutMs,
-          maxOutputBytes: RAW_OUTPUT_LIMIT_BYTES,
-          onForcedTermination: () => killContainer(containerName)
-        });
-
-        timedOut ||= commandResult.timedOut;
-        outputLimitExceeded ||= commandResult.outputLimitExceeded;
+        let commandResult;
+        try {
+          commandResult = await runCapturedProcess(dockerCommand.command, dockerCommand.args, {
+            timeoutMs: dockerCommand.timeoutMs,
+            maxOutputBytes: RAW_OUTPUT_LIMIT_BYTES,
+            signal
+          });
+          timedOut ||= commandResult.timedOut;
+          outputLimitExceeded ||= commandResult.outputLimitExceeded;
+        } finally {
+          if (!commandResult || timedOut || outputLimitExceeded || commandResult.signal || signal?.aborted) {
+            await removeContainer(containerName);
+          }
+        }
         const passed = commandResult.exitCode === 0 && !commandResult.timedOut && !commandResult.outputLimitExceeded;
         checks.push({
           id: check.id,

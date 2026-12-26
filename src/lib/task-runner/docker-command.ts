@@ -31,6 +31,13 @@ function assertSafeArgument(value: string, label: string): void {
   }
 }
 
+function isSafeMountPath(value: string): boolean {
+  return path.posix.isAbsolute(value)
+    && path.posix.normalize(value) === value
+    && !value.endsWith("/")
+    && !/[\p{Cc}",\\]/u.test(value);
+}
+
 export function assertPinnedImage(image: string): void {
   if (!PINNED_IMAGE_PATTERN.test(image)) {
     throw new Error("Runner images must be pinned by sha256 digest.");
@@ -40,8 +47,8 @@ export function assertPinnedImage(image: string): void {
 export function buildRootlessDockerCommand(input: DockerCommandInput): DockerCommand {
   assertPinnedImage(input.image);
 
-  if (!path.isAbsolute(input.workspacePath) || input.workspacePath.includes(",")) {
-    throw new Error("Docker workspace path must be an absolute path without commas.");
+  if (!isSafeMountPath(input.workspacePath)) {
+    throw new Error("Docker workspace path must be a normalized absolute path without unsafe characters.");
   }
 
   if (!CONTAINER_NAME_PATTERN.test(input.containerName)) {
@@ -60,11 +67,9 @@ export function buildRootlessDockerCommand(input: DockerCommandInput): DockerCom
 
   for (const mount of input.readOnlyMounts ?? []) {
     if (
-      !path.isAbsolute(mount.source)
-      || mount.source.includes(",")
+      !isSafeMountPath(mount.source)
+      || !isSafeMountPath(mount.destination)
       || !mount.destination.startsWith("/workspace/")
-      || mount.destination.includes(",")
-      || mount.destination.includes("..")
     ) {
       throw new Error("Additional Docker mounts must be safe read-only workspace paths.");
     }
