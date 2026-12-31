@@ -2,6 +2,7 @@ import { isIP } from "node:net";
 import { NextResponse } from "next/server";
 
 import { positiveIntEnv } from "@/lib/env";
+import { readJsonBody } from "@/lib/json-body";
 import { reviewSessionLimiter, reviewSubmitLimiter } from "@/lib/rate-limit";
 
 import { asReviewDataError, ReviewDataError } from "./errors";
@@ -54,35 +55,12 @@ export function assertSameOrigin(request: Request) {
   }
 }
 
-export async function readBoundedJsonBody(request: Request): Promise<unknown> {
-  const tooLarge = new ReviewDataError("PAYLOAD_TOO_LARGE", "Request body is too large.", 413);
-  const invalid = new ReviewDataError("INVALID_JSON", "Invalid JSON body.", 400);
-  if (Number(request.headers.get("content-length")) > MAX_REQUEST_BYTES) throw tooLarge;
-  if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
-    throw new ReviewDataError("UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json.", 415);
-  }
-  if (!request.body) throw invalid;
-
-  const reader = request.body.getReader();
-  const buffer = new Uint8Array(MAX_REQUEST_BYTES);
-  let size = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (size + value.byteLength > MAX_REQUEST_BYTES) {
-        void reader.cancel().catch(() => {});
-        throw tooLarge;
-      }
-      buffer.set(value, size);
-      size += value.byteLength;
-    }
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, size)));
-  } catch (error) {
-    throw error === tooLarge ? tooLarge : invalid;
-  } finally {
-    reader.releaseLock();
-  }
+export function readBoundedJsonBody(request: Request): Promise<unknown> {
+  return readJsonBody(request, MAX_REQUEST_BYTES, {
+    tooLarge: new ReviewDataError("PAYLOAD_TOO_LARGE", "Request body is too large.", 413),
+    invalid: new ReviewDataError("INVALID_JSON", "Invalid JSON body.", 400),
+    unsupported: new ReviewDataError("UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json.", 415)
+  });
 }
 
 export function limitReviewWrite(request: Request, action: "SUBMIT" | "SESSION") {

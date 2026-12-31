@@ -10,7 +10,7 @@ const SUBMISSION_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
 const MAX_DURATION_MS = 2_147_483_647;
 
 export function assertAttemptId(id: string) {
-  if (!/^c[a-z0-9]{24}$/.test(id)) {
+  if (typeof id !== "string" || !/^c[a-z0-9]{24}$/.test(id)) {
     throw new ReviewDataError("INVALID_ATTEMPT_ID", "Invalid review attempt ID.", 400);
   }
 }
@@ -86,7 +86,10 @@ export async function createReviewAttempt(input: CreateReviewAttemptInput) {
   return retryReviewWrite(async () => {
     const existing = await db.reviewAttempt.findUnique({
       where: { sessionId_submissionId: { sessionId: input.sessionId, submissionId: input.submissionId } },
-      select: { ...select, provisionalFeedback: true, answerSnapshot: true }
+      select: {
+        ...select, evaluatorVersion: true, provisionalFeedback: true, answerSnapshot: true,
+        adjudication: { select: { finalScore: true, feedback: true, createdAt: true } }
+      }
     });
 
     if (existing) {

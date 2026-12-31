@@ -4,6 +4,7 @@ import { GET as getRun } from "../../src/app/api/task/runs/[id]/route";
 import { POST as submitTask } from "../../src/app/api/task/[slug]/submit/route";
 import { taskSubmitLimiter } from "../../src/lib/rate-limit";
 import * as challenge from "../../src/lib/task-runner/challenge";
+import { TASK_REQUEST_MAX_BYTES } from "../../src/lib/task-runner/http";
 import { InMemoryTaskRepository, registerTaskRepository } from "../../src/lib/task-runner/repository";
 import { VALID_TASK_PATCH } from "./fixtures";
 
@@ -77,6 +78,37 @@ describe("Task Runner API", () => {
       body: JSON.stringify({ patch: VALID_TASK_PATCH })
     }), { params: Promise.resolve({ slug: "001-typescript-slug-normalization" }) });
   }
+
+  function postBody(body: BodyInit, contentType = "application/json") {
+    const init: RequestInit & { duplex: "half" } = {
+      method: "POST", headers: { "content-type": contentType }, body, duplex: "half"
+    };
+    return submitTask(new Request("http://localhost/api/task/submit", init), {
+      params: Promise.resolve({ slug: "001-typescript-slug-normalization" })
+    });
+  }
+
+  it("requires the exact JSON media type and valid UTF-8", async () => {
+    const body = JSON.stringify({ patch: VALID_TASK_PATCH });
+    expect((await postBody(body, "application/jsonp")).status).toBe(415);
+    expect((await postBody(body, "Application/JSON; charset=utf-8")).status).toBe(202);
+    const malformed = new TextEncoder().encode(body);
+    malformed[body.indexOf("empty")] = 0xff;
+    expect((await postBody(malformed)).status).toBe(400);
+  });
+
+  it("cancels oversized streams without letting a cancellation failure replace the 413", async () => {
+    const cancel = vi.fn().mockRejectedValue(new Error("disconnected"));
+    const stream = new ReadableStream({
+      pull(controller) { controller.enqueue(new Uint8Array(TASK_REQUEST_MAX_BYTES / 2 + 1)); },
+      cancel
+    });
+    const response = await postBody(stream);
+    expect(response.status).toBe(413);
+    expect(await response.json()).toMatchObject({ code: "PATCH_TOO_LARGE" });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(stream.locked).toBe(false);
+  });
 
   it("returns structured 503 responses for a corrupt challenge without disclosing details", async () => {
     vi.spyOn(challenge, "getTaskChallenge").mockImplementationOnce(() => {

@@ -95,10 +95,16 @@ describe("anonymous sessions", () => {
     }
   });
 
-  it("rejects cross-origin deletion", async () => {
-    const response = await DELETE(new Request(origin, { method: "DELETE", headers: { cookie, origin: "https://other.test" } }));
-    expect(response.status).toBe(403);
-    expect(sessions.deleteMany).not.toHaveBeenCalled();
+  it("rejects cross-origin cookie writes before session lookup", async () => {
+    const headers = { cookie, origin: "https://other.test" };
+    for (const response of [
+      await start(new Request(origin, { method: "POST", headers })),
+      await DELETE(new Request(origin, { method: "DELETE", headers }))
+    ]) {
+      expect(response.status).toBe(403);
+      expect(response.headers.has("set-cookie")).toBe(false);
+    }
+    expect(getDb).not.toHaveBeenCalled();
   });
 
   it("limits session creation before allocating a second session", async () => {
@@ -162,7 +168,8 @@ it("counts adjudicated sessions and aggregates first attempts in the database wi
   });
   await stats();
   expect(attempts.groupBy).toHaveBeenCalledTimes(2);
-  expect(db.$transaction).toHaveBeenCalledWith(expect.any(Array), { isolationLevel: "RepeatableRead" });
+  expect(db.$transaction).toHaveBeenCalledTimes(2);
+  expect(db.$transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: "RepeatableRead" });
   expect(attempts.groupBy.mock.calls[1][0].where).toEqual({
     isFirstAttempt: true, status: "ADJUDICATED", adjudication: { finalScore: { gte: 80 } }
   });
@@ -170,6 +177,26 @@ it("counts adjudicated sessions and aggregates first attempts in the database wi
 });
 
 describe("public submissions", () => {
+  it.each(["shadow", "legacy", "v2"])("replays the original %s feedback and published decision on a retry", async (mode) => {
+    vi.stubEnv("REVIEW_EVALUATOR_MODE", mode === "v2" ? "legacy" : "v2");
+    const feedback = { score: 52, evaluatorVersion: mode === "v2" ? "review-evaluator-v2" : "review-evaluator-v2-legacy-compat" };
+    const shadowFeedback = mode === "shadow" ? { score: 75 } : null;
+    const reveal = { challengeVersion: "original" };
+    const createdAt = new Date(0);
+    attempts.findUnique.mockResolvedValueOnce({
+      id, challengeSlug: slug, status: "ADJUDICATED", evaluatorVersion: feedback.evaluatorVersion,
+      provisionalFeedback: shadowFeedback ? { ...feedback, shadowEvaluation: shadowFeedback } : feedback,
+      answerSnapshot: reveal,
+      adjudication: { finalScore: 80, feedback: "Verified", createdAt, overrideReason: "private", reviewerGithubId: "42" }
+    });
+    const response = await submit(post(), submitParams);
+    const result = await response.json();
+    expect(result).toMatchObject({ idempotent: true, evaluatorMode: mode, shadowFeedback, reveal });
+    expect(result.feedback).toEqual(feedback);
+    expect(result.attempt.final).toEqual({ score: 80, feedback: "Verified", adjudicatedAt: createdAt.toISOString() });
+    expect(attempts.create).not.toHaveBeenCalled();
+  });
+
   it.each([
     {}, { draft }, { ...body, draft: { ...draft, conclusion: "   short   " } },
     { ...body, draft: { ...draft, mergeDecision: "" } }, { ...body, draft: { ...draft, findings: [] } },
@@ -219,6 +246,13 @@ describe("public submissions", () => {
     const response = await submit(post(), submitParams);
     expect(response.status).toBe(500);
     expect(await response.text()).not.toContain("internal details");
+  });
+
+  it.each(["\0", "\ud800", "\udfff"])("rejects JSON escapes that cannot be persisted (case %#)", async (value) => {
+    const response = await submit(post({ ...body, draft: { ...draft, tests: value } }), submitParams);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ code: "INVALID_JSON" });
+    expect(getDb).not.toHaveBeenCalled();
   });
 
   it("stores a long-lived draft despite future clock skew, clamping the database Int duration", async () => {

@@ -88,20 +88,30 @@ export async function POST(request: Request, { params }: ReviewSubmitRouteProps)
       answerSnapshot: challenge.reveal,
       timing
     });
+    // A retry can arrive after adjudication or an evaluator mode change.
+    const stored = idempotent ? attempt.provisionalFeedback : null;
+    const { shadowEvaluation, ...originalFeedback } =
+      stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
+    const originalMode = shadowEvaluation ? "shadow"
+      : idempotent && attempt.evaluatorVersion.endsWith("-legacy-compat") ? "legacy" : "v2";
+    const final = idempotent && attempt.adjudication;
     const response = reviewJson({
       attempt: {
         id: attempt.id,
         status: attempt.status === "ADJUDICATED" ? "adjudicated" : "pending",
         attemptNumber: attempt.attemptNumber,
         isFirstAttempt: attempt.isFirstAttempt,
-        adjudicationDeadline: attempt.adjudicationDeadline
+        adjudicationDeadline: attempt.adjudicationDeadline,
+        ...(final && { final: {
+          score: final.finalScore, feedback: final.feedback, adjudicatedAt: final.createdAt
+        } })
       },
-      feedback: idempotent ? attempt.provisionalFeedback : feedback,
-      shadowFeedback: idempotent ? null : shadowFeedback,
+      feedback: idempotent ? originalFeedback : feedback,
+      shadowFeedback: idempotent ? shadowEvaluation ?? null : shadowFeedback,
       reveal: idempotent ? attempt.answerSnapshot : challenge.reveal,
       persistence: "stored",
       idempotent,
-      evaluatorMode
+      evaluatorMode: idempotent ? originalMode : evaluatorMode
     });
 
     if (setCookie) {

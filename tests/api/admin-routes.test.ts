@@ -149,7 +149,7 @@ describe("strict adjudication", () => {
   });
 });
 
-it("paginates with deterministic ties and skips the previous page's last row", async () => {
+it("excludes the cursor by ID even when it leaves the overdue queue between pages", async () => {
   const second = "c" + "b".repeat(24);
   db.reviewAttempt.findMany.mockResolvedValueOnce([{ id }, { id: second }]).mockResolvedValueOnce([{ id: second }]);
   const url = origin + "/api/admin/reviews?status=overdue&limit=1";
@@ -157,10 +157,13 @@ it("paginates with deterministic ties and skips the previous page's last row", a
   expect(await (await queue(new Request(url + "&cursor=" + id))).json()).toEqual({
     attempts: [{ id: second }], nextCursor: null
   });
-  expect(db.reviewAttempt.findMany).toHaveBeenLastCalledWith(expect.objectContaining({
-    cursor: { id }, skip: 1, take: 2, where: { status: "PENDING", adjudicationDeadline: { lt: expect.any(Date) } },
+  const secondQuery = db.reviewAttempt.findMany.mock.calls[1][0];
+  expect(secondQuery.skip ?? 0).toBe(0);
+  expect(secondQuery).toMatchObject({
+    cursor: { id }, take: 2,
+    where: { id: { not: id }, status: "PENDING", adjudicationDeadline: { lt: expect.any(Date) } },
     orderBy: [{ adjudicationDeadline: "asc" }, { createdAt: "asc" }, { id: "asc" }]
-  }));
+  });
   expect((await queue(new Request(url + "&cursor=bad"))).status).toBe(400);
   expect(db.reviewAttempt.findMany).toHaveBeenCalledTimes(2);
 });

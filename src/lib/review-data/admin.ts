@@ -25,12 +25,14 @@ export async function listReviewQueuePage(filter: ReviewQueueFilter, limit = 100
         : {};
 
   const attempts = await getDb().reviewAttempt.findMany({
-    where,
+    // A reviewer may have finalized the cursor row between requests. Exclude
+    // that ID explicitly so we never skip the next still-pending attempt.
+    where: cursor ? { ...where, id: { not: cursor } } : where,
     orderBy: filter === "adjudicated"
       ? [{ updatedAt: "desc" }, { id: "desc" }]
       : [{ adjudicationDeadline: "asc" }, { createdAt: "asc" }, { id: "asc" }],
     take: pageSize + 1,
-    ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+    ...(cursor ? { cursor: { id: cursor } } : {}),
     select: {
       id: true,
       challengeSlug: true,

@@ -6,6 +6,10 @@ import { deleteReviewSession, getOrCreateReviewSession, reviewSessionClearCookie
 export async function POST(request: Request) {
   try {
     requireReviewPersistence();
+    // Preserve headerless API clients while checking browser-initiated cookie writes.
+    if (["origin", "referer", "sec-fetch-site"].some((header) => request.headers.has(header))) {
+      assertSameOrigin(request);
+    }
     const limited = limitReviewWrite(request, "SESSION");
     if (limited) return limited;
 
