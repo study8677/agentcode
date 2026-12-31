@@ -80,7 +80,7 @@ const anchorSchema = z.object({
   lineIncludes: z.string().min(1)
 }).strict();
 const findingSchema = z.object({
-  id: z.string().min(1),
+  id: z.string().min(1).max(128),
   kind: z.enum(["defect", "verification", "test"]),
   required: z.boolean(),
   severity: z.enum(["critical", "high", "medium", "low", "check"]),
@@ -99,7 +99,7 @@ const findingSchema = z.object({
   matchTerms: matchGroupsSchema.optional()
 }).strict();
 const disallowedSchema = z.object({
-  id: z.string().min(1),
+  id: z.string().min(1).max(128),
   description: z.string().min(1),
   fields: z.array(z.enum(["conclusion", "problem", "evidence", "impact", "fix", "tests"])).min(1),
   match: matchGroupsSchema,
@@ -109,9 +109,9 @@ const expectedSchema = z.object({
   schemaVersion: z.literal(2),
   canMerge: z.boolean(),
   mergeRationale: z.string().optional(),
-  requiredFindings: z.array(findingSchema).min(1),
+  requiredFindings: z.array(findingSchema).min(1).max(100),
   optionalFindings: z.array(findingSchema),
-  disallowedConclusions: z.array(disallowedSchema)
+  disallowedConclusions: z.array(disallowedSchema).max(100)
 }).strict();
 
 function fail(slug, message) { errors.push(`${slug}: ${message}`); }
@@ -218,9 +218,11 @@ const { getTaskChallenge, taskChallengeManifestSchema } = await tsImport(
   "../../src/lib/task-runner/challenge.ts", import.meta.url
 );
 const taskRoot = join(repoRoot, "challenges", "task");
-const taskDirs = readdirSync(taskRoot, { withFileTypes: true }).filter((entry) => entry.isDirectory());
+process.chdir(repoRoot);
+const taskDirs = readdirSync(taskRoot, { withFileTypes: true }).filter((entry) => entry.isDirectory() || entry.isSymbolicLink());
 for (const { name: slug } of taskDirs) {
   try {
+    taskChallengeManifestSchema.shape.slug.parse(slug);
     const task = getTaskChallenge(slug);
     if (!task) {
       const manifest = readJson(join(taskRoot, slug, "manifest.json"));

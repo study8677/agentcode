@@ -7,15 +7,15 @@ import { z } from "zod";
 import { assertPinnedImage } from "./docker-command";
 
 const safeRelativePathSchema = z.string().min(1).refine((value) => (
-  !path.posix.isAbsolute(value)
-  && !value.includes("\\")
+  !path.win32.isAbsolute(value)
+  && !/[\\:\p{Cc}]/u.test(value)
   && !value.split("/").some((component) => component === "" || component === "." || component === "..")
 ), "Path must be a normalized relative POSIX path.");
 
 const taskCheckSchema = z.strictObject({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/),
   kind: z.enum(["public", "hidden"]),
-  argv: z.array(z.string().min(1).max(1024)).min(1).max(16)
+  argv: z.array(z.string().min(1).max(1024).regex(/^[^\0\r\n]+$/)).min(1).max(16)
 });
 
 export const taskChallengeManifestSchema = z.strictObject({
@@ -57,7 +57,7 @@ export type TaskChallenge = {
 };
 
 function assertUniqueCheckIds(manifest: TaskChallengeManifest): void {
-  const ids = new Set<string>();
+  const ids = new Set(["patch-apply"]);
 
   for (const check of manifest.checks) {
     if (ids.has(check.id)) {
@@ -93,8 +93,9 @@ function assertDirectoryInsideChallenge(rootDirectory: string, relativeDirectory
 function walkFiles(rootDirectory: string, currentDirectory = rootDirectory): string[] {
   const files: string[] = [];
 
-  for (const entry of readdirSync(currentDirectory, { withFileTypes: true }).sort((left, right) => left.name.localeCompare(right.name))) {
-    const absolutePath = path.join(currentDirectory, entry.name);
+  // A queued version must not depend on the web or worker process locale.
+  for (const name of readdirSync(currentDirectory).sort()) {
+    const absolutePath = path.join(currentDirectory, name);
     const stat = lstatSync(absolutePath);
 
     if (stat.isSymbolicLink()) {
@@ -163,6 +164,10 @@ export function getTaskChallenge(slug: string): TaskChallenge | null {
   assertUniqueCheckIds(manifest);
   const starterDirectory = assertDirectoryInsideChallenge(rootDirectory, manifest.starterDirectory);
   const hiddenDirectory = assertDirectoryInsideChallenge(rootDirectory, manifest.hiddenDirectory);
+  if (starterDirectory === hiddenDirectory || starterDirectory.startsWith(hiddenDirectory + path.sep)
+    || hiddenDirectory.startsWith(starterDirectory + path.sep)) {
+    throw new Error("Starter and hidden task directories must be disjoint.");
+  }
 
   return {
     manifest,
