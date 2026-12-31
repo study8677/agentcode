@@ -1,6 +1,8 @@
 export type TaskRunnerErrorCode =
   | "TASK_RUNNER_DISABLED"
   | "TASK_RUNNER_UNAVAILABLE"
+  | "TASK_QUEUE_FULL"
+  | "RATE_LIMITED"
   | "INVALID_REQUEST"
   | "PATCH_TOO_LARGE"
   | "INVALID_PATCH"

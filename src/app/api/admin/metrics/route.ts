@@ -1,11 +1,9 @@
-import { NextResponse } from "next/server";
-
-import { authenticateReviewer, getReviewMetrics, reviewDataErrorResponse } from "@/lib/review-data";
+import { reviewJson, authenticateReviewer, getReviewMetrics, reviewDataErrorResponse } from "@/lib/review-data";
 
 export async function GET() {
   try {
     await authenticateReviewer();
-    return NextResponse.json(await getReviewMetrics());
+    return reviewJson(await getReviewMetrics());
   } catch (error) {
     return reviewDataErrorResponse(error);
   }

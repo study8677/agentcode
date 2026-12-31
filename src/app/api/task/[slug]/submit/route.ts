@@ -1,5 +1,8 @@
+import { isIP } from "node:net";
 import { NextResponse } from "next/server";
 
+import { positiveIntEnv } from "../../../../../lib/env";
+import { taskSubmitLimiter } from "../../../../../lib/rate-limit";
 import { getTaskChallenge } from "../../../../../lib/task-runner/challenge";
 import { TaskRepositoryUnavailableError, TaskRunnerError } from "../../../../../lib/task-runner/errors";
 import { isTaskRunnerEnabled } from "../../../../../lib/task-runner/feature";
@@ -24,14 +27,26 @@ export async function POST(request: Request, { params }: TaskSubmitRouteProps): 
     return errorResponse(new TaskRunnerError("TASK_RUNNER_DISABLED", "Task runner is not available.", 404));
   }
 
-  const { slug } = await params;
-  const challenge = getTaskChallenge(slug);
-
-  if (!challenge) {
-    return errorResponse(new TaskRunnerError("CHALLENGE_NOT_FOUND", "Task challenge not found.", 404));
-  }
-
   try {
+    // Only trust a client address if the deployment overwrites this header at the proxy.
+    const address = process.env.TASK_TRUST_PROXY === "true" && request.headers.get("x-real-ip");
+    const retryMs = taskSubmitLimiter.consume(
+      address && isIP(address) ? address : "shared",
+      positiveIntEnv("TASK_SUBMIT_RATE_LIMIT", 10),
+      positiveIntEnv("TASK_SUBMIT_RATE_WINDOW_MS", 60_000)
+    );
+    if (retryMs) {
+      const response = errorResponse(new TaskRunnerError("RATE_LIMITED", "Too many task submissions.", 429));
+      response.headers.set("Retry-After", String(Math.ceil(retryMs / 1000)));
+      return response;
+    }
+
+    const { slug } = await params;
+    const challenge = getTaskChallenge(slug);
+    if (!challenge) {
+      throw new TaskRunnerError("CHALLENGE_NOT_FOUND", "Task challenge not found.", 404);
+    }
+
     const body = await readTaskJsonBody(request);
 
     if (!body || typeof body !== "object" || Array.isArray(body)) {

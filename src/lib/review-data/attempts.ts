@@ -3,9 +3,17 @@ import { Prisma, ReviewAttemptStatus } from "@prisma/client";
 import { getDb } from "@/lib/db";
 
 import { ReviewDataError } from "./errors";
+import { retryReviewWrite } from "./transaction";
 
 const SUBMISSION_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
-const MAX_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
+// Prisma Int is a signed 32-bit count of milliseconds.
+const MAX_DURATION_MS = 2_147_483_647;
+
+export function assertAttemptId(id: string) {
+  if (typeof id !== "string" || !/^c[a-z0-9]{24}$/.test(id)) {
+    throw new ReviewDataError("INVALID_ATTEMPT_ID", "Invalid review attempt ID.", 400);
+  }
+}
 
 function jsonValue(value: unknown, field: string): Prisma.InputJsonValue {
   try {
@@ -21,8 +29,8 @@ function jsonValue(value: unknown, field: string): Prisma.InputJsonValue {
   }
 }
 
-function validateSubmissionId(submissionId: string) {
-  if (!SUBMISSION_ID_PATTERN.test(submissionId)) {
+export function validateSubmissionId(submissionId: unknown): asserts submissionId is string {
+  if (typeof submissionId !== "string" || !SUBMISSION_ID_PATTERN.test(submissionId)) {
     throw new ReviewDataError(
       "INVALID_SUBMISSION_ID",
       "submissionId must contain 8-128 letters, numbers, underscores, or hyphens.",
@@ -31,24 +39,18 @@ function validateSubmissionId(submissionId: string) {
   }
 }
 
-function normalizeTiming(timing?: { startedAt?: string | Date | null; durationMs?: number | null }) {
-  let startedAt: Date | null = null;
+export function normalizeTiming(timing?: CreateReviewAttemptInput["timing"]) {
+  const start = timing?.startedAt;
+  const timestamp = start instanceof Date ? start.getTime() : typeof start === "string" ? Date.parse(start) : NaN;
+  const now = Date.now();
+  const duration = timing?.durationMs;
 
-  if (timing?.startedAt) {
-    startedAt = timing.startedAt instanceof Date ? timing.startedAt : new Date(timing.startedAt);
-
-    if (Number.isNaN(startedAt.getTime()) || startedAt.getTime() > Date.now() + 60_000) {
-      throw new ReviewDataError("INVALID_TIMING", "timing.startedAt is invalid.", 422);
-    }
-  }
-
-  const durationMs = timing?.durationMs ?? null;
-
-  if (durationMs !== null && (!Number.isInteger(durationMs) || durationMs < 0 || durationMs > MAX_DURATION_MS)) {
-    throw new ReviewDataError("INVALID_TIMING", "timing.durationMs is invalid.", 422);
-  }
-
-  return { startedAt, durationMs };
+  return {
+    startedAt: timestamp >= 0 && timestamp <= now + 15 * 60_000 ? new Date(Math.min(timestamp, now)) : null,
+    durationMs: typeof duration === "number" && Number.isInteger(duration) && duration >= 0
+      ? Math.min(duration, MAX_DURATION_MS)
+      : null
+  };
 }
 
 export type CreateReviewAttemptInput = {
@@ -76,25 +78,32 @@ export async function createReviewAttempt(input: CreateReviewAttemptInput) {
   const timing = normalizeTiming(input.timing);
   const db = getDb();
 
-  const existing = await db.reviewAttempt.findUnique({
-    where: {
-      sessionId_submissionId: {
-        sessionId: input.sessionId,
-        submissionId: input.submissionId
+  const select = {
+    id: true, status: true, challengeSlug: true, attemptNumber: true,
+    isFirstAttempt: true, adjudicationDeadline: true
+  } as const;
+
+  return retryReviewWrite(async () => {
+    const existing = await db.reviewAttempt.findUnique({
+      where: { sessionId_submissionId: { sessionId: input.sessionId, submissionId: input.submissionId } },
+      select: {
+        ...select, evaluatorVersion: true, provisionalFeedback: true, answerSnapshot: true,
+        adjudication: { select: { finalScore: true, feedback: true, createdAt: true } }
       }
-    },
-    include: { adjudication: true }
-  });
+    });
 
-  if (existing) {
-    return { attempt: existing, idempotent: true };
-  }
+    if (existing) {
+      if (existing.challengeSlug !== input.challengeSlug) {
+        throw new ReviewDataError("SUBMISSION_ID_CONFLICT", "Submission ID belongs to another challenge.", 409);
+      }
+      return { attempt: existing, idempotent: true as const };
+    }
 
-  try {
     const attempt = await db.$transaction(async (tx) => {
       const previous = await tx.reviewAttempt.findFirst({
         where: { sessionId: input.sessionId, challengeSlug: input.challengeSlug },
-        orderBy: [{ attemptNumber: "desc" }, { createdAt: "desc" }]
+        orderBy: { attemptNumber: "desc" },
+        select: { id: true, attemptNumber: true }
       });
       const now = new Date();
 
@@ -115,36 +124,19 @@ export async function createReviewAttempt(input: CreateReviewAttemptInput) {
           durationMs: timing.durationMs,
           adjudicationDeadline: new Date(now.getTime() + 24 * 60 * 60 * 1000)
         },
-        include: { adjudication: true }
+        select
       });
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 
-    return { attempt, idempotent: false };
-  } catch (error) {
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
-      const duplicate = await db.reviewAttempt.findUnique({
-        where: {
-          sessionId_submissionId: {
-            sessionId: input.sessionId,
-            submissionId: input.submissionId
-          }
-        },
-        include: { adjudication: true }
-      });
-
-      if (duplicate) {
-        return { attempt: duplicate, idempotent: true };
-      }
-    }
-
-    throw error;
-  }
+    return { attempt, idempotent: false as const };
+  });
 }
 
 export async function getOwnedReviewAttempt(sessionId: string, attemptId: string) {
   const attempt = await getDb().reviewAttempt.findFirst({
     where: { id: attemptId, sessionId },
-    include: { adjudication: true }
+    omit: { rawDraft: true, answerSnapshot: true },
+    include: { adjudication: { omit: { overrideReason: true, reviewerGithubId: true } } }
   });
 
   if (!attempt) {

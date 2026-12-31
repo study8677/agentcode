@@ -76,3 +76,28 @@ describe("buildRootlessDockerCommand", () => {
     })).toThrow(/non-root/);
   });
 });
+
+const valid = {
+  image: IMAGE, workspacePath: "/tmp/work", containerName: "agentcode-123-0",
+  argv: ["node", "--test"], uid: 1001, gid: 1001
+};
+
+it("passes the exact cleanup name once", () => {
+  const { args } = buildRootlessDockerCommand(valid);
+  expect(args.filter((arg) => arg === "--name")).toHaveLength(1);
+  expect(args[args.indexOf("--name") + 1]).toBe(valid.containerName);
+  expect(() => buildRootlessDockerCommand({ ...valid, containerName: "invalid\nname" })).toThrow(/name/);
+});
+
+it.each(["\0", "\n", "\r", '"', ",", "\\", "/../", "/./", "//", "\t"])(
+  "rejects ambiguous mount paths %#", (unsafe) => {
+    const value = "/workspace/part" + unsafe + "end";
+    expect(() => buildRootlessDockerCommand({ ...valid, workspacePath: value })).toThrow(/workspace/);
+    for (const mount of [
+      { source: value, destination: "/workspace/hidden" },
+      { source: "/tmp/hidden", destination: value }
+    ]) {
+      expect(() => buildRootlessDockerCommand({ ...valid, readOnlyMounts: [mount] })).toThrow(/mounts/);
+    }
+  }
+);

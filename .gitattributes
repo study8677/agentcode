@@ -1,0 +1,2 @@
+# Git applies canonical LF patches to the same starter tree on every checkout.
+challenges/task/** text=auto eol=lf

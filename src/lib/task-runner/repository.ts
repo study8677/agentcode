@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 
 import { getDb } from "../db";
-import { TaskRepositoryUnavailableError } from "./errors";
+import { positiveIntEnv } from "../env";
+import { TaskRepositoryUnavailableError, TaskRunnerError } from "./errors";
 import type {
   ClaimedTaskRun,
   CompleteTaskRunInput,
@@ -23,7 +24,7 @@ export interface TaskRepository {
 type SqlClient = {
   $queryRawUnsafe<T = unknown>(query: string, ...values: unknown[]): Promise<T>;
   $executeRawUnsafe(query: string, ...values: unknown[]): Promise<number>;
-  $transaction<T>(callback: (transaction: SqlClient) => Promise<T>): Promise<T>;
+  $transaction<T>(callback: (transaction: SqlClient) => Promise<T>, options: { isolationLevel: "ReadCommitted" }): Promise<T>;
 };
 
 type SqlTaskRunRow = {
@@ -116,6 +117,21 @@ function selectRunColumns(alias: string): string {
     ${alias}."finishedAt"`;
 }
 
+function assertQueueCapacity(total: number, perChallenge: number): void {
+  if (
+    total >= positiveIntEnv("TASK_QUEUE_MAX_IN_FLIGHT", 100)
+    || perChallenge >= positiveIntEnv("TASK_QUEUE_MAX_PER_CHALLENGE", 20)
+  ) {
+    throw new TaskRunnerError("TASK_QUEUE_FULL", "Task queue is full. Try again later.", 503);
+  }
+}
+
+function staleAfterMs(): number {
+  return positiveIntEnv("TASK_RUN_STALE_MS", 300_000);
+}
+
+const EXPIRED_LOG = "Worker lease expired before the task completed.";
+
 export class PostgresTaskRepository implements TaskRepository {
   constructor(private readonly database: SqlClient) {}
 
@@ -125,6 +141,16 @@ export class PostgresTaskRepository implements TaskRepository {
 
     try {
       return await this.database.$transaction(async (transaction) => {
+        // Serialize admissions. The next statement gets a fresh snapshot after the lock wait.
+        await transaction.$queryRawUnsafe("SELECT 1 FROM pg_advisory_xact_lock(1749765342, 1)");
+        const [counts] = await transaction.$queryRawUnsafe<{ total: number; perChallenge: number }[]>(
+          `SELECT COUNT(*)::int AS total,
+                  (COUNT(*) FILTER (WHERE "challengeSlug" = $1))::int AS "perChallenge"
+           FROM "TaskRun" WHERE "status" IN ('QUEUED', 'RUNNING')`,
+          input.challengeSlug
+        );
+        assertQueueCapacity(counts.total, counts.perChallenge);
+
         await transaction.$executeRawUnsafe(
           `INSERT INTO "TaskSubmission"
             ("id", "challengeSlug", "challengeVersion", "patchHash", "patchText", "patchBytes", "createdAt")
@@ -154,8 +180,9 @@ export class PostgresTaskRepository implements TaskRepository {
         }
 
         return mapRunRow(rows[0]);
-      });
+      }, { isolationLevel: "ReadCommitted" });
     } catch (error) {
+      if (error instanceof TaskRunnerError) throw error;
       throw new TaskRepositoryUnavailableError("Failed to persist the task submission and queue entry.", { cause: error });
     }
   }
@@ -179,7 +206,12 @@ export class PostgresTaskRepository implements TaskRepository {
   async claimNext(workerId: string): Promise<ClaimedTaskRun | null> {
     try {
       const rows = await this.database.$queryRawUnsafe<SqlTaskRunRow[]>(
-        `WITH candidate AS (
+        `WITH expired AS (
+           UPDATE "TaskRun"
+           SET "status" = 'FAILED', "verdict" = 'ERROR', "finishedAt" = NOW(), "logs" = $3
+           WHERE "status" = 'RUNNING'
+             AND COALESCE("startedAt", "queuedAt") < NOW() - $2::int * INTERVAL '1 millisecond'
+         ), candidate AS (
            SELECT r."id"
            FROM "TaskRun" r
            WHERE r."status" = 'QUEUED'::"RunStatus"
@@ -196,7 +228,7 @@ export class PostgresTaskRepository implements TaskRepository {
          SELECT ${selectRunColumns("c")}, s."patchText", s."patchHash", c."workerId"
          FROM claimed c
          JOIN "TaskSubmission" s ON s."id" = c."submissionId"`,
-        workerId
+        workerId, staleAfterMs(), EXPIRED_LOG
       );
 
       const row = rows[0];
@@ -258,6 +290,8 @@ export class InMemoryTaskRepository implements TaskRepository {
   async enqueue(input: EnqueueTaskInput): Promise<TaskRunRecord> {
     const submissionId = randomUUID();
     const runId = randomUUID();
+    const active = [...this.runs.values()].filter((r) => r.status === "queued" || r.status === "running");
+    assertQueueCapacity(active.length, active.filter((r) => r.challengeSlug === input.challengeSlug).length);
     const now = new Date();
     const submission = { ...input, id: submissionId };
     const run: TaskRunRecord & { workerId: string | null } = {
@@ -288,6 +322,15 @@ export class InMemoryTaskRepository implements TaskRepository {
   }
 
   async claimNext(workerId: string): Promise<ClaimedTaskRun | null> {
+    const cutoff = Date.now() - staleAfterMs();
+    for (const candidate of this.runs.values()) {
+      if (candidate.status === "running" && (candidate.startedAt ?? candidate.queuedAt).getTime() < cutoff) {
+        candidate.status = "failed";
+        candidate.verdict = "error";
+        candidate.logs = EXPIRED_LOG;
+        candidate.finishedAt = new Date();
+      }
+    }
     const run = [...this.runs.values()]
       .filter((candidate) => candidate.status === "queued")
       .sort((left, right) => left.queuedAt.getTime() - right.queuedAt.getTime())[0];
@@ -340,9 +383,5 @@ export function createDefaultTaskRepository(): TaskRepository {
 }
 
 export function getTaskRepository(): TaskRepository {
-  if (!globalTaskRepository.agentCodeTaskRepository) {
-    globalTaskRepository.agentCodeTaskRepository = createDefaultTaskRepository();
-  }
-
-  return globalTaskRepository.agentCodeTaskRepository;
+  return globalTaskRepository.agentCodeTaskRepository ?? createDefaultTaskRepository();
 }

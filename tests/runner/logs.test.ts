@@ -24,3 +24,28 @@ describe("sanitizeTaskLog", () => {
     expect(output).toContain("[log truncated at 1 MiB]");
   });
 });
+
+it("redacts quoted values, JSON keys and escaped quotes", () => {
+  const output = sanitizeTaskLog(`{"token": "private value", "API_KEY":"a\\"secret"} password='hidden words' DSN=opaque`);
+  expect(output).not.toMatch(/private|value|secret|hidden|words|opaque/);
+  expect(output.match(/\[REDACTED\]/g)).toHaveLength(4);
+});
+
+it.each(["postgres", "postgresql", "redis", "rediss", "amqp", "mongodb", "mongodb+srv", "mysql"])(
+  "removes %s URL credentials", (scheme) => {
+    expect(sanitizeTaskLog(`${scheme}://user:private@server/db`)).toBe(`${scheme}://[REDACTED]@server/db`);
+  }
+);
+
+it("never exceeds a custom byte budget or splits a UTF-8 character", () => {
+  for (let maxBytes = 0; maxBytes < 120; maxBytes++) {
+    const output = sanitizeTaskLog("测🌱".repeat(50), { maxBytes });
+    expect(Buffer.byteLength(output)).toBeLessThanOrEqual(maxBytes);
+    expect(output).not.toContain("\uFFFD");
+    expect(output).not.toContain("1 MiB");
+  }
+});
+
+it("removes NULs before redaction and database persistence", () => {
+  expect(sanitizeTaskLog("to\0ken=private\0")).toBe("token=[REDACTED]");
+});

@@ -27,36 +27,41 @@ export function AdjudicationForm({
     setSubmitting(true);
     setMessage("");
 
-    const form = new FormData(event.currentTarget);
-    const items = rubricItems.map((item) => ({
-      rubricItemId: item.id,
-      core: form.get(`${item.id}:core`) as Result,
-      impact: form.get(`${item.id}:impact`) as Result,
-      testQuality: form.get(`${item.id}:testQuality`) as Result,
-      fixOrRationale: form.get(`${item.id}:fixOrRationale`) as Result
-    }));
-    const response = await fetch(`/api/admin/reviews/${attemptId}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        mergeDecision: form.get("mergeDecision"),
-        items,
-        falsePositives: falsePositiveRules.map((rule) => ({ ruleId: rule.id, confirmed: form.get(`fp:${rule.id}`) === "on" })),
-        contradictionConfirmed: form.get("contradictionConfirmed") === "on",
-        feedback: form.get("feedback"),
-        overrideReason: form.get("overrideReason")
-      })
-    });
-    const body = await response.json().catch(() => ({})) as { error?: string };
+    try {
+      const form = new FormData(event.currentTarget);
+      const items = rubricItems.map((item) => ({
+        rubricItemId: item.id,
+        core: form.get(`${item.id}:core`) as Result,
+        impact: form.get(`${item.id}:impact`) as Result,
+        testQuality: form.get(`${item.id}:testQuality`) as Result,
+        fixOrRationale: form.get(`${item.id}:fixOrRationale`) as Result
+      }));
+      const response = await fetch(`/api/admin/reviews/${encodeURIComponent(attemptId)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mergeDecision: form.get("mergeDecision"),
+          items,
+          falsePositives: falsePositiveRules.map((rule) => ({ ruleId: rule.id, confirmed: form.get(`fp:${rule.id}`) === "on" })),
+          contradictionConfirmed: form.get("contradictionConfirmed") === "on",
+          feedback: form.get("feedback"),
+          overrideReason: form.get("overrideReason")
+        })
+      });
+      const body = await response.json().catch(() => ({})) as { error?: string };
 
-    if (!response.ok) {
-      setMessage(body.error ?? "终审保存失败。");
+      if (!response.ok) {
+        setMessage(body.error ?? "终审保存失败。");
+        return;
+      }
+
+      setMessage("终审已发布。");
+      router.refresh();
+    } catch {
+      setMessage("网络请求失败，请刷新确认终审状态后重试。");
+    } finally {
       setSubmitting(false);
-      return;
     }
-
-    setMessage("终审已发布。");
-    router.refresh();
   }
 
   return (
@@ -94,7 +99,8 @@ function ResultSelect({ name, label }: { name: string; label: string }) {
   return (
     <label style={{ display: "grid", gap: 6, fontSize: 14 }}>
       {label}
-      <select name={name} defaultValue="miss" style={{ padding: 8, borderRadius: 8, border: "1px solid #d0d5dd" }}>
+      <select name={name} defaultValue="" required style={{ padding: 8, borderRadius: 8, border: "1px solid #d0d5dd" }}>
+        <option value="" disabled>请选择</option>
         {resultOptions.map((result) => <option key={result} value={result}>{result}</option>)}
       </select>
     </label>

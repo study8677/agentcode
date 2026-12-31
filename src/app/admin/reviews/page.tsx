@@ -1,14 +1,16 @@
 import Link from "next/link";
+import { notFound } from "next/navigation";
 
 import {
   authenticateReviewer,
-  listReviewQueue,
+  listReviewQueuePage,
+  ReviewDataError,
   type ReviewQueueFilter
 } from "@/lib/review-data";
 
 export const dynamic = "force-dynamic";
 
-type PageProps = { searchParams: Promise<{ status?: string }> };
+type PageProps = { searchParams: Promise<{ status?: string; cursor?: string }> };
 const filters: ReviewQueueFilter[] = ["pending", "overdue", "adjudicated", "all"];
 
 function scoreOf(feedback: unknown) {
@@ -41,7 +43,7 @@ export default async function AdminReviewsPage({ searchParams }: PageProps) {
 
   const query = await searchParams;
   const filter = filters.includes(query.status as ReviewQueueFilter) ? query.status as ReviewQueueFilter : "pending";
-  const queue = await loadQueue(filter);
+  const queue = await loadQueue(filter, query.cursor);
 
   if (queue.error) {
     return <AdminMessage title="无法加载终审队列" detail={queue.error} />;
@@ -93,6 +95,9 @@ export default async function AdminReviewsPage({ searchParams }: PageProps) {
             </table>
           )}
         </section>
+        {queue.nextCursor && (
+          <Link href={`/admin/reviews?status=${filter}&cursor=${queue.nextCursor}`} style={styles.link}>下一页</Link>
+        )}
       </main>
   );
 }
@@ -101,21 +106,27 @@ async function loadReviewer() {
   try {
     return { reviewer: await authenticateReviewer(), error: null };
   } catch (error) {
-    const message = error instanceof Error ? error.message : "未知配置错误";
-    return { reviewer: null, error: message, unauthorized: message.includes("session is required") };
+    if (error instanceof ReviewDataError) {
+      if (error.code === "ADMIN_DISABLED") notFound();
+      if (error.code === "REVIEWER_UNAUTHORIZED") return { reviewer: null, unauthorized: true };
+    }
+    console.error("Failed to authenticate reviewer", error);
+    return { reviewer: null, error: "无法验证登录状态，请稍后重试。" };
   }
 }
 
-async function loadQueue(filter: ReviewQueueFilter) {
+async function loadQueue(filter: ReviewQueueFilter, cursor?: string) {
   try {
     const now = Date.now();
-    const attempts = (await listReviewQueue(filter)).map((attempt) => ({
+    const page = await listReviewQueuePage(filter, 100, cursor);
+    const attempts = page.attempts.map((attempt) => ({
       ...attempt,
       overdue: attempt.status === "PENDING" && attempt.adjudicationDeadline.getTime() < now
     }));
-    return { attempts, error: null };
+    return { attempts, nextCursor: page.nextCursor, error: null };
   } catch (error) {
-    return { attempts: [], error: error instanceof Error ? error.message : "数据库请求失败" };
+    console.error("Failed to load review queue", error);
+    return { attempts: [], error: "无法加载队列，请稍后重试。" };
   }
 }
 

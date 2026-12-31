@@ -1,19 +1,21 @@
 import { hostname } from "node:os";
 
-import { getTaskChallenge } from "../src/lib/task-runner/challenge";
+import { closeDb } from "../src/lib/db";
+import { listReadyTaskChallenges } from "../src/lib/task-runner/challenge";
 import { createDefaultTaskRepository } from "../src/lib/task-runner/repository";
 import { DockerTaskExecutor } from "./docker-executor";
 import { assertWorkerPreflight } from "./preflight";
 import { TaskWorker } from "./worker";
 
 async function main(): Promise<void> {
-  const challenge = getTaskChallenge("001-typescript-slug-normalization");
-
-  if (!challenge) {
-    throw new Error("Runner Alpha task challenge is missing.");
+  const challenges = listReadyTaskChallenges();
+  if (!challenges.length) {
+    throw new Error("No READY task challenges found.");
   }
 
-  await assertWorkerPreflight(challenge.manifest.image);
+  for (const image of new Set(challenges.map((challenge) => challenge.manifest.image))) {
+    await assertWorkerPreflight(image);
+  }
   const worker = new TaskWorker(
     createDefaultTaskRepository(),
     new DockerTaskExecutor(),
@@ -27,7 +29,7 @@ async function main(): Promise<void> {
   await worker.start(controller.signal);
 }
 
-void main().catch((error: unknown) => {
+void main().finally(closeDb).catch((error: unknown) => {
   process.stderr.write(`Task worker failed to start: ${error instanceof Error ? error.message : "unknown error"}\n`);
   process.exitCode = 1;
 });

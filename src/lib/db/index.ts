@@ -1,1 +1,1 @@
-export { DatabaseUnavailableError, getDb } from "./client";
+export { closeDb, DatabaseUnavailableError, getDb } from "./client";

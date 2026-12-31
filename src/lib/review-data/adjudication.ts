@@ -1,28 +1,47 @@
 import { Prisma, ReviewAttemptStatus } from "@prisma/client";
+import { z } from "zod";
 
 import { getDb } from "../db";
 
+import { assertAttemptId } from "./attempts";
 import { ReviewDataError } from "./errors";
+import { retryReviewWrite } from "./transaction";
 
 export const ADJUDICATION_RESULTS = ["hit", "partial", "miss"] as const;
 export type AdjudicationResult = typeof ADJUDICATION_RESULTS[number];
 
-export type RubricAdjudication = {
-  rubricItemId: string;
-  core: AdjudicationResult;
-  impact: AdjudicationResult;
-  testQuality: AdjudicationResult;
-  fixOrRationale: AdjudicationResult;
-};
+const verdict = z.enum(ADJUDICATION_RESULTS);
+const identifier = z.string().min(1).max(128);
+const adjudicationSchema = z.strictObject({
+  mergeDecision: verdict,
+  items: z.array(z.strictObject({
+    rubricItemId: identifier,
+    core: verdict,
+    impact: verdict,
+    testQuality: verdict,
+    fixOrRationale: verdict
+  })).min(1).max(100).refine((items) => new Set(items.map((item) => item.rubricItemId)).size === items.length),
+  falsePositives: z.array(z.strictObject({
+    ruleId: identifier,
+    confirmed: z.boolean()
+  })).max(100).refine((rules) => new Set(rules.map((rule) => rule.ruleId)).size === rules.length),
+  contradictionConfirmed: z.boolean(),
+  feedback: z.string().max(10_000).trim().min(1),
+  overrideReason: z.string().max(4_000).trim().min(1)
+});
 
-export type AdjudicationInput = {
-  mergeDecision: AdjudicationResult;
-  items: RubricAdjudication[];
-  falsePositives: Array<{ ruleId: string; confirmed: boolean }>;
-  contradictionConfirmed: boolean;
-  feedback: string;
-  overrideReason: string;
-};
+export type AdjudicationInput = z.infer<typeof adjudicationSchema>;
+export type RubricAdjudication = AdjudicationInput["items"][number];
+
+function parseAdjudication(value: unknown) {
+  const result = adjudicationSchema.safeParse(value);
+  if (!result.success) {
+    throw new ReviewDataError(
+      "INVALID_ADJUDICATION", "Valid rubric verdicts, feedback and an audit reason are required.", 422
+    );
+  }
+  return result.data;
+}
 
 function factor(result: AdjudicationResult) {
   return result === "hit" ? 1 : result === "partial" ? 0.5 : 0;
@@ -36,67 +55,53 @@ function average(items: RubricAdjudication[], key: keyof Omit<RubricAdjudication
   return items.reduce((sum, item) => sum + factor(item[key]), 0) / items.length;
 }
 
-function validateInput(input: AdjudicationInput) {
-  if (!ADJUDICATION_RESULTS.includes(input.mergeDecision)) {
-    throw new ReviewDataError("INVALID_ADJUDICATION", "mergeDecision must be hit, partial, or miss.", 422);
-  }
-
-  if (!Array.isArray(input.items) || input.items.length === 0) {
-    throw new ReviewDataError("INVALID_ADJUDICATION", "At least one rubric item must be adjudicated.", 422);
-  }
-
-  if (!Array.isArray(input.falsePositives)) {
-    throw new ReviewDataError("INVALID_ADJUDICATION", "falsePositives must be an array.", 422);
-  }
-
-  const ids = new Set<string>();
-
-  for (const item of input.items) {
-    if (!item.rubricItemId || ids.has(item.rubricItemId)) {
-      throw new ReviewDataError("INVALID_ADJUDICATION", "Rubric item IDs must be present and unique.", 422);
-    }
-
-    ids.add(item.rubricItemId);
-
-    for (const key of ["core", "impact", "testQuality", "fixOrRationale"] as const) {
-      if (!ADJUDICATION_RESULTS.includes(item[key])) {
-        throw new ReviewDataError("INVALID_ADJUDICATION", `${key} must be hit, partial, or miss.`, 422);
-      }
-    }
-  }
-
-  if (!input.feedback.trim() || !input.overrideReason.trim()) {
-    throw new ReviewDataError(
-      "INVALID_ADJUDICATION",
-      "Final feedback and an audit reason are required.",
-      422
-    );
-  }
+function record(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
-function expectedRubricIds(snapshot: unknown) {
-  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
-    return [];
-  }
-
-  const record = snapshot as Record<string, unknown>;
-  const reveal = record.reveal && typeof record.reveal === "object" && !Array.isArray(record.reveal)
-    ? record.reveal as Record<string, unknown>
-    : record;
-  const candidates = Array.isArray(reveal.requiredFindings)
+export function rubricItems(snapshot: unknown) {
+  const root = record(snapshot);
+  const reveal = record(root?.reveal) ?? root;
+  const candidates = Array.isArray(reveal?.requiredFindings)
     ? reveal.requiredFindings
-    : Array.isArray(reveal.rubricItems)
-      ? reveal.rubricItems.filter((item) => !item || typeof item !== "object" || (item as Record<string, unknown>).required !== false)
+    : Array.isArray(reveal?.rubricItems)
+      ? reveal.rubricItems.filter((item) => record(item)?.required !== false)
       : [];
 
-  return candidates
-    .map((item) => item && typeof item === "object" ? (item as Record<string, unknown>).id : null)
-    .filter((id): id is string => typeof id === "string" && id.length > 0);
+  return candidates.map((candidate) => {
+    const item = record(candidate);
+    if (typeof item?.id !== "string") {
+      throw new ReviewDataError("INVALID_SNAPSHOT", "The stored rubric is invalid.", 422);
+    }
+    return { id: item.id, label: typeof item.summary === "string" ? item.summary : item.id };
+  });
+}
+
+export function falsePositiveRules(snapshot: unknown) {
+  const root = record(snapshot);
+  const reveal = record(root?.reveal) ?? root;
+  const candidates = Array.isArray(reveal?.disallowedConclusions)
+    ? reveal.disallowedConclusions
+    : Array.isArray(reveal?.falsePositiveRules)
+      ? reveal.falsePositiveRules
+      : [];
+
+  return candidates.map((candidate, index) => {
+    const item = record(candidate);
+    if (typeof candidate === "string") return { id: `legacy-disallowed-${index + 1}`, label: candidate };
+    if (typeof item?.id !== "string") {
+      throw new ReviewDataError("INVALID_SNAPSHOT", "The stored false-positive rule is invalid.", 422);
+    }
+    const label = [item.description, item.title, item.summary].find((text): text is string => typeof text === "string");
+    return { id: item.id, label: label ?? item.id };
+  });
 }
 
 export function calculateAdjudicationScore(input: AdjudicationInput) {
-  validateInput(input);
+  return score(parseAdjudication(input));
+}
 
+function score(input: AdjudicationInput) {
   const dimensions = {
     mergeDecision: Math.round(30 * factor(input.mergeDecision)),
     core: Math.round(30 * average(input.items, "core")),
@@ -129,14 +134,16 @@ export function calculateAdjudicationScore(input: AdjudicationInput) {
   };
 }
 
-export async function adjudicateReviewAttempt(attemptId: string, reviewerGithubId: string, input: AdjudicationInput) {
-  const calculated = calculateAdjudicationScore(input);
+export async function adjudicateReviewAttempt(attemptId: string, reviewerGithubId: string, value: unknown) {
+  assertAttemptId(attemptId);
+  const input = parseAdjudication(value);
+  const calculated = score(input);
   const db = getDb();
 
-  return db.$transaction(async (tx) => {
+  return retryReviewWrite(() => db.$transaction(async (tx) => {
     const attempt = await tx.reviewAttempt.findUnique({
       where: { id: attemptId },
-      include: { adjudication: true }
+      select: { status: true, answerSnapshot: true, adjudication: { select: { id: true } } }
     });
 
     if (!attempt) {
@@ -147,20 +154,17 @@ export async function adjudicateReviewAttempt(attemptId: string, reviewerGithubI
       throw new ReviewDataError("ALREADY_ADJUDICATED", "This attempt already has a final adjudication.", 409);
     }
 
-    const expectedIds = expectedRubricIds(attempt.answerSnapshot);
+    const required = rubricItems(attempt.answerSnapshot);
+    const expected = new Set(required.map((item) => item.id));
+    if (required.length !== input.items.length || input.items.some(({ rubricItemId }) => !expected.has(rubricItemId))) {
+      throw new ReviewDataError(
+        "INCOMPLETE_ADJUDICATION", "Every required rubric item must be adjudicated exactly once.", 422
+      );
+    }
 
-    if (expectedIds.length > 0) {
-      const submittedIds = new Set(input.items.map((item) => item.rubricItemId));
-      const exactMatch = expectedIds.length === submittedIds.size && expectedIds.every((id) => submittedIds.has(id));
-
-      if (!exactMatch) {
-        throw new ReviewDataError(
-          "INCOMPLETE_ADJUDICATION",
-          "Every required rubric item must be adjudicated exactly once.",
-          422,
-          { expectedIds }
-        );
-      }
+    const allowed = new Set(falsePositiveRules(attempt.answerSnapshot).map((rule) => rule.id));
+    if (input.falsePositives.some(({ ruleId }) => !allowed.has(ruleId))) {
+      throw new ReviewDataError("INVALID_ADJUDICATION", "Unknown false-positive rule.", 422);
     }
 
     const adjudication = await tx.reviewAdjudication.create({
@@ -173,11 +177,11 @@ export async function adjudicateReviewAttempt(attemptId: string, reviewerGithubI
           contradictionConfirmed: input.contradictionConfirmed,
           dimensions: calculated.dimensions,
           penalties: calculated.penalties
-        } as Prisma.InputJsonValue,
-        falsePositiveResults: input.falsePositives as Prisma.InputJsonValue,
+        },
+        falsePositiveResults: input.falsePositives,
         finalScore: calculated.score,
-        feedback: input.feedback.trim(),
-        overrideReason: input.overrideReason.trim()
+        feedback: input.feedback,
+        overrideReason: input.overrideReason
       }
     });
 
@@ -187,5 +191,5 @@ export async function adjudicateReviewAttempt(attemptId: string, reviewerGithubI
     });
 
     return adjudication;
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
 }

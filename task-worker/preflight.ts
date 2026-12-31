@@ -10,13 +10,8 @@ const PREFLIGHT_OUTPUT_BYTES = 64 * 1024;
 async function runDockerPreflight(args: string[]): Promise<string> {
   const result = await runCapturedProcess("docker", args, {
     timeoutMs: PREFLIGHT_TIMEOUT_MS,
-    maxOutputBytes: PREFLIGHT_OUTPUT_BYTES,
-    env: {
-      DOCKER_HOST: process.env.DOCKER_HOST,
-      HOME: process.env.HOME,
-      NODE_ENV: process.env.NODE_ENV,
-      PATH: process.env.PATH
-    }
+    stdoutOnly: true,
+    maxOutputBytes: PREFLIGHT_OUTPUT_BYTES
   });
 
   if (result.exitCode !== 0 || result.timedOut || result.outputLimitExceeded) {
@@ -45,9 +40,10 @@ export async function assertWorkerPreflight(image: string): Promise<void> {
   await access("/sys/fs/cgroup/cgroup.controllers");
   assertPinnedImage(image);
 
-  const securityOptions = await runDockerPreflight(["info", "--format", "{{json .SecurityOptions}}"]);
+  const output = await runDockerPreflight(["info", "--format", "{{json .SecurityOptions}}"]);
+  const securityOptions: unknown = JSON.parse(output);
 
-  if (!securityOptions.toLowerCase().includes("rootless")) {
+  if (!Array.isArray(securityOptions) || !securityOptions.includes("name=rootless")) {
     throw new Error("Docker daemon is not running in rootless mode.");
   }
 

@@ -147,13 +147,14 @@ export function validateReviewDraft(draft: ReviewDraft, reveal: ReviewReveal): R
       ids.add(finding.id);
     }
 
-    const isLegacyFlatDraft = finding.id === "legacy-finding" && finding.fileName === "";
-    const lineCount = reveal.fileLineCounts[finding.fileName];
-    if (!isLegacyFlatDraft && lineCount === undefined) {
+    const lineCount = Object.hasOwn(reveal.fileLineCounts, finding.fileName)
+      ? reveal.fileLineCounts[finding.fileName]
+      : undefined;
+    if (lineCount === undefined) {
       issues.push({ path: `${path}.fileName`, code: "unknown_file", message: "Finding file is not reviewable." });
     }
 
-    if (!Number.isInteger(finding.lineNumber) || finding.lineNumber < 1 || (!isLegacyFlatDraft && finding.lineNumber > lineCount)) {
+    if (!Number.isInteger(finding.lineNumber) || finding.lineNumber < 1 || (lineCount !== undefined && finding.lineNumber > lineCount)) {
       issues.push({ path: `${path}.lineNumber`, code: "invalid_line", message: "Finding line is outside the reviewable file." });
     }
 
@@ -271,43 +272,70 @@ function candidateFor(
   return { itemIndex, findingIndex, weight, fields };
 }
 
-/** Exact maximum-weight bipartite assignment. Challenge rubrics are small. */
+/**
+ * Rectangular Hungarian assignment. Each row is a submitted finding (at most 20).
+ * Minimize negated weights, with zero cost for absent edges and padding columns.
+ * This permits unmatched findings and costs O(rows² × max(rows, rubric size)).
+ */
 function assignFindings(items: ReviewExpectedFinding[], findings: ReviewLineFinding[]) {
-  const candidates = items.map((item, itemIndex) =>
-    findings
-      .map((finding, findingIndex) => candidateFor(item, itemIndex, finding, findingIndex))
-      .filter((candidate): candidate is CandidateMatch => Boolean(candidate))
+  const assigned: Array<CandidateMatch | null> = items.map(() => null);
+  if (!items.length || !findings.length) return assigned;
+
+  const edges = findings.map((finding, row) =>
+    items.map((item, column) => candidateFor(item, column, finding, row))
   );
-  let bestWeight = -1;
-  let best: Array<CandidateMatch | null> = items.map(() => null);
+  const columns = Math.max(items.length, findings.length);
+  const rowPotential = new Array<number>(findings.length + 1).fill(0);
+  const columnPotential = new Array<number>(columns + 1).fill(0);
+  const matchedRow = new Array<number>(columns + 1).fill(0);
+  const predecessor = new Array<number>(columns + 1).fill(0);
 
-  function visit(itemIndex: number, used: Set<number>, weight: number, selected: Array<CandidateMatch | null>) {
-    if (itemIndex === items.length) {
-      if (weight > bestWeight) {
-        bestWeight = weight;
-        best = [...selected];
+  for (let row = 1; row <= findings.length; row++) {
+    // Column zero starts an augmenting path from the new unmatched row.
+    matchedRow[0] = row;
+    const distance = new Array<number>(columns + 1).fill(Infinity);
+    const visited = new Set<number>();
+    let column = 0;
+    do {
+      visited.add(column);
+      const current = matchedRow[column];
+      let delta = Infinity;
+      let next = 0;
+      for (let j = 1; j <= columns; j++) {
+        if (visited.has(j)) continue;
+        const cost = -(edges[current - 1][j - 1]?.weight ?? 0);
+        const reduced = cost - rowPotential[current] - columnPotential[j];
+        if (reduced < distance[j]) {
+          distance[j] = reduced;
+          predecessor[j] = column;
+        }
+        if (distance[j] < delta) {
+          delta = distance[j];
+          next = j;
+        }
       }
-      return;
-    }
-
-    selected.push(null);
-    visit(itemIndex + 1, used, weight, selected);
-    selected.pop();
-
-    for (const candidate of candidates[itemIndex]) {
-      if (used.has(candidate.findingIndex)) {
-        continue;
+      for (let j = 0; j <= columns; j++) {
+        if (visited.has(j)) {
+          rowPotential[matchedRow[j]] += delta;
+          columnPotential[j] -= delta;
+        } else {
+          distance[j] -= delta;
+        }
       }
-      used.add(candidate.findingIndex);
-      selected.push(candidate);
-      visit(itemIndex + 1, used, weight + candidate.weight, selected);
-      selected.pop();
-      used.delete(candidate.findingIndex);
+      column = next;
+    } while (matchedRow[column] !== 0);
+
+    while (column !== 0) {
+      const previous = predecessor[column];
+      matchedRow[column] = matchedRow[previous];
+      column = previous;
     }
   }
 
-  visit(0, new Set(), 0, []);
-  return best;
+  for (let j = 1; j <= items.length; j++) {
+    if (matchedRow[j]) assigned[j - 1] = edges[matchedRow[j] - 1][j - 1];
+  }
+  return assigned;
 }
 
 function normalizeDisallowedRule(value: string | ReviewDisallowedRule, index: number): ReviewDisallowedRule {

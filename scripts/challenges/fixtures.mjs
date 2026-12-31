@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { challengeDirectories } from "./lib.mjs";
 
@@ -36,7 +37,9 @@ if (errors.length) {
   process.exitCode = 1;
 } else {
   process.stdout.write(`validated fixture inventory: ${count}/100\n`);
-  const result = spawnSync("pnpm", ["exec", "vitest", "run", "tests/evaluator/review-evaluator.test.ts", "-t", "review evaluator v2 golden fixtures"], {
+  // Invoke the installed CLI directly, including on Windows where pnpm is a .cmd shim.
+  const vitest = fileURLToPath(new URL("./vitest.mjs", import.meta.resolve("vitest/package.json")));
+  const result = spawnSync(process.execPath, [vitest, "run", "tests/evaluator/review-evaluator.test.ts", "-t", "review evaluator v2 golden fixtures"], {
     cwd: process.cwd(),
     encoding: "utf8",
     stdio: "inherit"
