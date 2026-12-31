@@ -39,6 +39,14 @@ function createFindingId() {
   return `finding-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
+function saveDraft(key: string, draft: ReviewDraft, startedAt: string) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify({ draft, startedAt }));
+  } catch {
+    // A full or disabled storage area must not prevent submission.
+  }
+}
+
 function normalizeStoredDraft(value: unknown): ReviewDraft {
   const saved = value && typeof value === "object" ? value as Record<string, unknown> : {};
   const mergeDecision = saved.mergeDecision === "yes" || saved.mergeDecision === "no" || saved.mergeDecision === "unknown"
@@ -136,36 +144,32 @@ export function ReviewWorkspace({
   }, [attempt, submitted]);
 
   useEffect(() => {
-    const savedDraft = window.localStorage.getItem(storageKey) ?? window.localStorage.getItem(previousStorageKey);
-
-    if (!savedDraft) {
-      window.localStorage.removeItem(legacyStorageKey);
-      return;
-    }
-
     try {
+      const savedDraft = window.localStorage.getItem(storageKey) ?? window.localStorage.getItem(previousStorageKey);
+      if (!savedDraft) {
+        window.localStorage.removeItem(legacyStorageKey);
+        return;
+      }
+
       const parsed = JSON.parse(savedDraft) as unknown;
+      const stored = parsed && typeof parsed === "object" && "draft" in parsed
+        ? parsed as { draft: unknown; startedAt?: unknown }
+        : { draft: parsed };
+      const restored = normalizeStoredDraft(stored.draft);
       const timeout = window.setTimeout(() => {
-        if (parsed && typeof parsed === "object" && "draft" in parsed) {
-          const stored = parsed as { draft: unknown; startedAt?: unknown };
-          setDraft(normalizeStoredDraft(stored.draft));
-          if (typeof stored.startedAt === "string") {
-            startedAt.current = stored.startedAt;
-          }
-        } else {
-          setDraft(normalizeStoredDraft(parsed));
-        }
+        setDraft(restored);
+        if (typeof stored.startedAt === "string") startedAt.current = stored.startedAt;
       }, 0);
 
       return () => window.clearTimeout(timeout);
     } catch {
-      window.localStorage.removeItem(storageKey);
+      // Continue with the in-memory draft if storage is inaccessible or invalid.
     }
   }, [legacyStorageKey, previousStorageKey, storageKey]);
 
   useEffect(() => {
     const timeout = window.setTimeout(() => {
-      window.localStorage.setItem(storageKey, JSON.stringify({ draft, startedAt: startedAt.current }));
+      saveDraft(storageKey, draft, startedAt.current);
     }, 800);
 
     return () => window.clearTimeout(timeout);
@@ -225,9 +229,10 @@ export function ReviewWorkspace({
   }
 
   async function submitReview() {
+    const submittedId = submissionId.current;
     setSubmitting(true);
     setSubmitError("");
-    window.localStorage.setItem(storageKey, JSON.stringify({ draft, startedAt: startedAt.current }));
+    saveDraft(storageKey, draft, startedAt.current);
 
     try {
       const response = await fetch(`/api/review/${encodeURIComponent(challengeSlug)}/submit`, {
@@ -236,7 +241,7 @@ export function ReviewWorkspace({
           "Content-Type": "application/json"
         },
         body: JSON.stringify({
-          submissionId: submissionId.current,
+          submissionId: submittedId,
           draft,
           timing: {
             startedAt: startedAt.current,
@@ -255,11 +260,13 @@ export function ReviewWorkspace({
         feedback: ReviewFeedbackV2;
         reveal: ReviewReveal;
       };
+      if (submissionId.current !== submittedId) return;
       setFeedback(result.feedback);
       setReveal(result.reveal);
       setAttempt(result.attempt);
       setSubmitted(true);
     } catch (error) {
+      if (submissionId.current !== submittedId) return;
       setSubmitted(false);
       setSubmitError(error instanceof Error ? error.message : "提交失败，请稍后重试。");
     } finally {
