@@ -10,6 +10,13 @@ afterEach(async () => {
 });
 
 describe("database lifecycle", () => {
+  it.each([undefined, "  "])("never supplies a fallback migration target for %s", async (url) => {
+    vi.stubEnv("DATABASE_URL", url);
+    vi.resetModules();
+    const { default: config } = await import("../../prisma.config");
+    expect(config.datasource?.url).toBeUndefined();
+  });
+
   it("requires an explicit runtime URL", () => {
     vi.stubEnv("DATABASE_URL", " ");
     expect(getDb).toThrow(DatabaseUnavailableError);
