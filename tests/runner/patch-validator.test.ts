@@ -106,7 +106,7 @@ describe("strict patch grammar", () => {
     "@@ -1 +1 @@\n-a\n+b\n+c\n",
     "@@ -0,0 +0,0 @@\n", "@@ -1 +1 @@\n\\ No newline at end of file\n-a\n+b\n",
     "@@ -1 +1 @@\n-a\n?oops\n+b\n", "@@ -1 +1 @@\n-a\n+bad\0\n",
-    "@@ -1 +1 @@\n-a\n+bad\u001b\n"
+    "@@ -1 +1 @@\n-a\n+bad\u001b\n", "@@ -1 +1 @@\n-a\n+bare\rreturn\n"
   ])("rejects malformed hunks %#", (hunk) => {
     expect(() => validateUnifiedDiff(header + files + hunk, ["src/slug.ts"])).toThrow(TaskRunnerError);
   });
@@ -131,7 +131,8 @@ describe("strict patch grammar", () => {
     }
   );
 
-  it.each(["/etc/file", "C:/file", "src/../file", "src/./file", "src/\tfile", "src/a\u007f", "src/.git/config"])(
+  it.each(["/etc/file", "C:/file", "C:file", "src/../file", "src/./file", "src/\tfile", "src/a\u007f",
+    "src/.git/config", "src/nul.ts", "src/a:stream", "src/.git./config", "src/Com1"])(
     "rejects unsafe paths even with a matching allowlist %#", (file) => {
       const patch = VALID_TASK_PATCH.replaceAll("src/slug.ts", file);
       expect(() => validateUnifiedDiff(patch, [file])).toThrow(TaskRunnerError);

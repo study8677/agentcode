@@ -31,11 +31,19 @@ describe("runCapturedProcess", () => {
     expect(result).toMatchObject({ timedOut: true, signal: "SIGTERM" });
   });
 
-  it("escalates to SIGKILL if SIGTERM is ignored", async () => {
+  it.runIf(process.platform !== "win32")("escalates to SIGKILL if SIGTERM is ignored", async () => {
     const result = await runCapturedProcess(process.execPath, ["-e",
       'process.on("SIGTERM", () => require("fs").writeSync(1, "term")); setInterval(() => {}, 500)'
     ], { ...options, timeoutMs: 700 });
     expect(result).toMatchObject({ timedOut: true, signal: "SIGKILL", output: "term" });
+  });
+
+  it("keeps diagnostics out of machine-readable stdout while bounding both streams", async () => {
+    const args = ["-e", 'const fs = require("fs"); fs.writeSync(2, "warning"); fs.writeSync(1, "[]")'];
+    const result = await runCapturedProcess(process.execPath, args, { ...options, stdoutOnly: true });
+    expect(result.output).toBe("[]");
+    const limited = await runCapturedProcess(process.execPath, args, { ...options, stdoutOnly: true, maxOutputBytes: 8 });
+    expect(limited.outputLimitExceeded).toBe(true);
   });
 
   it("aborts a running process and rejects after shutdown", async () => {

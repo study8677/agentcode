@@ -2,10 +2,11 @@ import { createHash } from "node:crypto";
 import { lstat, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 
-import { assertEditablePath, validateUnifiedDiff } from "../src/lib/task-runner/patch-validator";
+import { TaskRunnerError } from "../src/lib/task-runner/errors";
+import { assertEditablePath, gitPatchText, validateUnifiedDiff } from "../src/lib/task-runner/patch-validator";
 import { runCapturedProcess } from "./process-runner";
 
-async function gitApply(workspace: string, patch: string, flags: string[]): Promise<string> {
+async function gitApply(workspace: string, patch: string, flags: string[], signal?: AbortSignal): Promise<string> {
   const args = [
     "-c", "core.symlinks=false",
     "-c", "protocol.file.allow=never",
@@ -15,12 +16,16 @@ async function gitApply(workspace: string, patch: string, flags: string[]): Prom
     cwd: workspace,
     env: { GIT_CEILING_DIRECTORIES: path.dirname(workspace) },
     input: patch,
+    signal,
     timeoutMs: 10_000,
     maxOutputBytes: 128 * 1024
   });
 
-  if (result.exitCode !== 0 || result.timedOut || result.outputLimitExceeded) {
-    throw new Error(result.output.trim() || "git apply rejected the patch");
+  if (result.signal || result.timedOut || result.outputLimitExceeded) {
+    throw new Error("Git did not finish applying the patch.");
+  }
+  if (result.exitCode !== 0) {
+    throw new TaskRunnerError("INVALID_PATCH", result.output.trim() || "git apply rejected the patch", 422);
   }
 
   return result.output;
@@ -36,7 +41,8 @@ async function snapshot(root: string, editable: Set<string>): Promise<Map<string
     if (stat.isDirectory()) {
       entries.set(relative, "directory");
       for (const name of await readdir(absolute)) {
-        await visit(path.join(relative, name));
+        // Git and the manifest always use POSIX separators, including on Windows.
+        await visit(path.posix.join(relative, name));
       }
     } else if (stat.isFile() && stat.nlink === 1) {
       if (editable.has(relative) && (stat.mode & 0o7111)) throw new Error("Unsafe file mode.");
@@ -53,14 +59,17 @@ async function snapshot(root: string, editable: Set<string>): Promise<Map<string
 export async function validateAndApplyPatch(
   workspace: string,
   patch: string,
-  allowedPaths: readonly string[]
+  allowedPaths: readonly string[],
+  signal?: AbortSignal
 ): Promise<string> {
+  signal?.throwIfAborted();
   const { paths } = validateUnifiedDiff(patch, allowedPaths);
+  const text = gitPatchText(patch);
   const editable = new Set(paths);
   const before = await snapshot(workspace, editable);
 
   // -z keeps paths literal. Reject binary counts, diagnostics, and any disagreement with our parser.
-  const stats = await gitApply(workspace, patch, ["--numstat", "-z"]);
+  const stats = await gitApply(workspace, text, ["--numstat", "-z"], signal);
   const records = stats.split("\0");
   if (records.pop() !== "" || records.length !== paths.length) {
     throw new Error("Unexpected git apply --numstat output.");
@@ -72,8 +81,8 @@ export async function validateAndApplyPatch(
     assertEditablePath(match[1], allowedPaths);
   }
 
-  const checked = await gitApply(workspace, patch, ["--check"]);
-  const applied = await gitApply(workspace, patch, []);
+  const checked = await gitApply(workspace, text, ["--check"], signal);
+  const applied = await gitApply(workspace, text, [], signal);
   const after = await snapshot(workspace, editable);
   for (const file of new Set([...before.keys(), ...after.keys()])) {
     if (before.get(file) === after.get(file) || editable.has(file)) continue;

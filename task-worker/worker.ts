@@ -1,6 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
 
-import { sanitizeTaskLog } from "../src/lib/task-runner/logs";
 import type { TaskRepository } from "../src/lib/task-runner/repository";
 import { TASK_WORKER_CONCURRENCY, type CompleteTaskRunInput } from "../src/lib/task-runner/types";
 import type { TaskExecutor } from "./docker-executor";
@@ -53,11 +52,11 @@ export class TaskWorker {
 
       try {
         result = await this.executor.execute(run, signal);
-      } catch (error) {
+      } catch {
         result = {
           status: "failed",
           checks: [],
-          logs: sanitizeTaskLog(`[runner-error]\n${error instanceof Error ? error.message : "Unknown task worker error."}\n`),
+          logs: "[runner-error]\nTask execution could not be completed.\n",
           verdict: "error",
           resourceUsage: {
             durationMs: 0,

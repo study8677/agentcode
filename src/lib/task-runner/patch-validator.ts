@@ -35,9 +35,10 @@ function pathMatches(pattern: string, candidate: string): boolean {
 export function assertEditablePath(candidate: string, editablePaths: readonly string[]): void {
   const components = candidate.toLowerCase().split("/");
   if (
-    !candidate || /[\s"\\\p{Cc}]/u.test(candidate)
+    !candidate || /[\s":<>|?*\\\p{Cc}]/u.test(candidate)
     || path.win32.isAbsolute(candidate)
     || components.some((part) => ["", ".", "..", ".git", ".gitmodules"].includes(part))
+    || components.some((part) => part.endsWith(".") || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/.test(part))
     || path.posix.normalize(candidate) !== candidate
     || !editablePaths.some((pattern) => pathMatches(pattern, candidate))
   ) {
@@ -81,6 +82,12 @@ function readHunk(lines: string[], cursor: number): number {
   return cursor;
 }
 
+export function gitPatchText(patch: string): string {
+  // Normalize transport line endings, retaining lone CRs for validation.
+  const text = patch.replaceAll("\r\n", "\n");
+  return text.endsWith("\n") ? text : text + "\n";
+}
+
 export function validateUnifiedDiff(patch: string, editablePaths: readonly string[]): ValidatedPatch {
   const bytes = Buffer.byteLength(patch, "utf8");
 
@@ -92,7 +99,8 @@ export function validateUnifiedDiff(patch: string, editablePaths: readonly strin
     invalidPatch("Patch cannot be empty.");
   }
 
-  if (/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(patch)) {
+  const text = gitPatchText(patch);
+  if (/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\p{Cs}]/u.test(text)) {
     invalidPatch("Control characters and binary patches are forbidden.", "UNSAFE_PATCH");
   }
 
@@ -100,7 +108,7 @@ export function validateUnifiedDiff(patch: string, editablePaths: readonly strin
     throw new Error("Task challenge must declare at least one editable path.");
   }
 
-  const lines = patch.split("\n");
+  const lines = text.split("\n");
   if (lines.at(-1) === "") lines.pop();
   if (lines.some((line) => Buffer.byteLength(line) > MAX_PATCH_LINE_BYTES)) {
     invalidPatch("Patch contains an excessively long line.", "UNSAFE_PATCH");

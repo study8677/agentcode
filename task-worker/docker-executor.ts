@@ -3,6 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { getTaskChallenge } from "../src/lib/task-runner/challenge";
 import { buildRootlessDockerCommand } from "../src/lib/task-runner/docker-command";
+import { TaskRunnerError } from "../src/lib/task-runner/errors";
 import { sanitizeTaskLog } from "../src/lib/task-runner/logs";
 import {
   TASK_LOG_MAX_BYTES,
@@ -13,7 +14,7 @@ import {
 } from "../src/lib/task-runner/types";
 import { validateAndApplyPatch } from "./git-patch";
 import { runCapturedProcess } from "./process-runner";
-import { createTaskWorkspace, removeTaskWorkspace, type TaskWorkspace } from "./workspace";
+import { createTaskWorkspace, prepareTaskMounts, removeTaskWorkspace, type TaskWorkspace } from "./workspace";
 
 const RAW_OUTPUT_LIMIT_BYTES = TASK_LOG_MAX_BYTES + 64 * 1024;
 
@@ -71,6 +72,7 @@ export class DockerTaskExecutor implements TaskExecutor {
     let outputLimitExceeded = false;
 
     try {
+      signal?.throwIfAborted();
       const challenge = getTaskChallenge(run.challengeSlug);
 
       if (!challenge || challenge.version !== run.challengeVersion || challenge.manifest.image !== run.imageDigest) {
@@ -86,17 +88,19 @@ export class DockerTaskExecutor implements TaskExecutor {
       workspace = await createTaskWorkspace(challenge);
 
       try {
-        const gitOutput = await validateAndApplyPatch(workspace.root, run.patch, challenge.manifest.editablePaths);
+        const gitOutput = await validateAndApplyPatch(workspace.root, run.patch, challenge.manifest.editablePaths, signal);
         checks.push({ id: "patch-apply", kind: "public", status: "passed", exitCode: 0, durationMs: 0 });
         logParts.push("[patch-apply]\n", gitOutput, "\n");
       } catch (error) {
+        if (!(error instanceof TaskRunnerError)) throw error;
         checks.push({ id: "patch-apply", kind: "public", status: "failed", exitCode: 1, durationMs: 0 });
-        logParts.push("[patch-apply]\n", error instanceof Error ? error.message : "Patch application failed.", "\n");
+        logParts.push("[patch-apply]\n", error.message, "\n");
 
         return this.result("rejected", checks, logParts, workspace.root, startedAt, false, false);
       }
 
       const identity = currentWorkerIdentity();
+      await prepareTaskMounts(workspace);
 
       for (let index = 0; index < challenge.manifest.checks.length; index += 1) {
         const check = challenge.manifest.checks[index];
@@ -138,7 +142,10 @@ export class DockerTaskExecutor implements TaskExecutor {
             await removeContainer(containerName);
           }
         }
-        const passed = commandResult.exitCode === 0 && !commandResult.timedOut && !commandResult.outputLimitExceeded;
+        // Docker reserves 125–127 for CLI and command startup failures.
+        const runnerFailed = commandResult.signal !== null || commandResult.exitCode === null
+          || [125, 126, 127].includes(commandResult.exitCode);
+        const passed = !runnerFailed && commandResult.exitCode === 0 && !timedOut && !outputLimitExceeded;
         checks.push({
           id: check.id,
           kind: check.kind,
@@ -146,6 +153,10 @@ export class DockerTaskExecutor implements TaskExecutor {
           exitCode: commandResult.exitCode,
           durationMs: commandResult.durationMs
         });
+        if (runnerFailed && !timedOut && !outputLimitExceeded) {
+          checks.push(...skippedChecks(challenge.manifest.checks, index + 1));
+          throw new Error("Task container failed.");
+        }
         logParts.push(
           `[${check.id}]\n`,
           check.kind === "hidden" ? (passed ? "hidden check passed" : "hidden check failed") : commandResult.output,
@@ -161,8 +172,9 @@ export class DockerTaskExecutor implements TaskExecutor {
       const allPassed = checks.every((check) => check.status === "passed");
       const verdict = allPassed ? "accepted" : timedOut || outputLimitExceeded ? "error" : "rejected";
       return this.result(verdict, checks, logParts, workspace.root, startedAt, timedOut, outputLimitExceeded);
-    } catch (error) {
-      logParts.push("[runner-error]\n", error instanceof Error ? error.message : "Unknown runner error.", "\n");
+    } catch {
+      // These logs are public. Filesystem and daemon exceptions can contain host paths.
+      logParts.push("[runner-error]\nTask execution could not be completed.\n");
       return this.result("error", checks, logParts, workspace?.root ?? "", startedAt, timedOut, outputLimitExceeded);
     } finally {
       if (workspace) {

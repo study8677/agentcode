@@ -15,6 +15,7 @@ export type CapturedProcessOptions = {
   input?: string;
   timeoutMs: number;
   maxOutputBytes: number;
+  stdoutOnly?: boolean;
   signal?: AbortSignal;
 };
 
@@ -73,12 +74,12 @@ export function runCapturedProcess(
     };
     options.signal?.addEventListener("abort", abort, { once: true });
 
-    const capture = (chunk: Buffer) => {
+    const capture = (chunk: Buffer, include = true) => {
       const previousBytes = capturedBytes;
 
       if (capturedBytes < options.maxOutputBytes) {
         const remaining = options.maxOutputBytes - capturedBytes;
-        chunks.push(chunk.subarray(0, remaining));
+        if (include) chunks.push(chunk.subarray(0, remaining));
         capturedBytes += Math.min(chunk.byteLength, remaining);
       }
 
@@ -89,7 +90,8 @@ export function runCapturedProcess(
     };
 
     child.stdout.on("data", capture);
-    child.stderr.on("data", capture);
+    // Even when stdout is machine-readable, count stderr against the same cap.
+    child.stderr.on("data", (chunk: Buffer) => capture(chunk, !options.stdoutOnly));
 
     const timeout = setTimeout(() => {
       timedOut = true;
@@ -97,7 +99,7 @@ export function runCapturedProcess(
     }, options.timeoutMs);
 
     child.stdin.on("error", (error: NodeJS.ErrnoException) => {
-      if (error.code === "EPIPE" || error.code === "ERR_STREAM_DESTROYED") return;
+      if (error.code === "EPIPE" || error.code === "ECONNRESET" || error.code === "ERR_STREAM_DESTROYED") return;
       failure = error;
       forceTerminate();
     });

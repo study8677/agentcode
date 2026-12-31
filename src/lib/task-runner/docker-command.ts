@@ -121,7 +121,7 @@ export function buildRootlessDockerCommand(input: DockerCommandInput): DockerCom
       "--tmpfs",
       "/tmp:rw,noexec,nosuid,nodev,size=67108864,mode=1777",
       "--tmpfs",
-      "/workspace/.cache:rw,noexec,nosuid,nodev,size=67108864,mode=0700",
+      `/workspace/.cache:rw,noexec,nosuid,nodev,size=67108864,mode=0700,uid=${input.uid},gid=${input.gid}`,
       ...(input.readOnlyMounts ?? []).flatMap((mount) => [
         "--mount",
         `type=bind,src=${mount.source},dst=${mount.destination},readonly`
